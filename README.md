@@ -1,6 +1,6 @@
 # ReasonLM
 
-ReasonLM is a small LM that has a dedicated reasoning pipeline. A part of the problem with smaller models is a lack of deep enough composition (vertical processing over layers). This effectively means that even if we give such models a lot of context, they are bound by their vocabulary and training to do only limited things. Since retrieval, multi-modality, and tool usage have been more or less solved, we focus on improving the one part left, which is small-scale general reasoning.
+ReasonLM is a framework to add a dedicated reasoning pipeline to small language models. A part of the problem with SLMs is a lack of deep enough composition (vertical processing over layers). This effectively means that even if we give such models a lot of context, they are bound by their vocabulary and training to do only limited things. Since retrieval, multi-modality, and tool usage have been more or less solved, we focus on improving the one part left, which is generalizing reasoning.
 
 Current reasoning efforts do really well to be fair. However, they do not really touch the surface of low-level models. Most are brute forced or trained for specific problems, which mathematically amounts to learning associative patterns in memory. These are largely patterns stored in the MLP layers of such transformers. Thus, there is a basic bottleneck here: the model learns and stores solutions by memorizing them, owing to the acres of space available inside it.
 
@@ -63,4 +63,7 @@ Any and all feedback is welcome!
 8. [ ] good god this actually worked.
 9. [ ] add access to the internet.
 10. [ ] add multimodality for processing images, videos, and audio.
+
+A moonshot goal of this project is to solve genesis (create new ideas organically), but that is dependent on the rest of the foundational work first.
+
  
