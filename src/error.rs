@@ -1,0 +1,24 @@
+// specifying a common error type for the project,
+// something we typically do second after setting up the file structure
+// keep appending this file after adding new libraries
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("io err: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json err: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unsupported data type: {0}")]
+    Dtype(String),
+    #[error("missing tensor: {0}")]
+    Missing(String),
+    #[error("bad shape: {0}")]
+    Shape(String),
+    #[error("bad header: {0}")]
+    BadHeader(String),
+    #[error("out of bounds: {0}")]
+    OutOfBounds(String),
+    #[error("safetensors: {0}")]
+    SafeTensors(#[from] safetensors::SafeTensorError),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

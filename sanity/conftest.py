@@ -1,0 +1,89 @@
+"""Config and shared fixtures. To extend: add a backend to BACKENDS, a prompt to PROMPTS."""
+import functools
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import torch
+
+LOADER_DIR = Path(__file__).resolve().parent.parent
+MODEL_DIR = LOADER_DIR.parent / "models" / "qwen2.5-0.5b-instruct"
+
+BACKENDS = ["cpu"]  # add "gpu" once dump.rs supports it
+PROMPTS = {
+    "short": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+    "long": (
+        "<|im_start|>system\nYou are Qwen2. You are a helpful assistant.<|im_end|>\n"
+        "<|im_start|>user\nExplain in a few sentences why the sky looks blue during the day "
+        "but turns red and orange at sunset. Mention how sunlight interacts with the "
+        "atmosphere and which wavelengths are scattered the most.<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    ),
+}
+GREEDY_STEPS = 20
+
+# float32 compute on bf16 weights: expect ~1e-3 drift, not 1e-7
+LOGITS_TOL = {"atol": 1e-3, "rtol": 1e-3}
+LAYER_TOL = {"atol": 1e-3, "rtol": 1e-3}
+
+
+@pytest.fixture(scope="session")
+def dump_binary():
+    subprocess.run(["cargo", "build", "--release", "--bin", "dump"], cwd=LOADER_DIR, check=True)
+    return LOADER_DIR / "target" / "release" / "dump"
+
+
+@pytest.fixture(scope="session")
+def reference_model():
+    from reference import load_reference
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    return load_reference(MODEL_DIR, device)
+
+
+@pytest.fixture(scope="session")
+def get_rust_record(dump_binary):
+    @functools.lru_cache(maxsize=None)
+    def run(backend, prompt_name):
+        result = subprocess.run(
+            [str(dump_binary), str(MODEL_DIR), "--backend", backend,
+             "--prompt", PROMPTS[prompt_name], "--greedy-steps", str(GREEDY_STEPS)],
+            capture_output=True, text=True, check=True,
+        )
+        return json.loads(result.stdout)
+
+    return run
+
+
+@pytest.fixture(scope="session")
+def get_reference_record(reference_model):
+    from reference import reference_record
+
+    model, tokenizer = reference_model
+
+    @functools.lru_cache(maxsize=None)
+    def run(prompt_name):
+        return reference_record(model, tokenizer, PROMPTS[prompt_name], GREEDY_STEPS)
+
+    return run
+
+
+@pytest.fixture(params=BACKENDS)
+def backend(request):
+    return request.param
+
+
+@pytest.fixture(params=list(PROMPTS))
+def prompt_name(request):
+    return request.param
+
+
+@pytest.fixture
+def rust_record(get_rust_record, backend, prompt_name):
+    return get_rust_record(backend, prompt_name)
+
+
+@pytest.fixture
+def reference_record(get_reference_record, prompt_name):
+    return get_reference_record(prompt_name)
