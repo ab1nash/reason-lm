@@ -2,7 +2,7 @@
 import numpy as np
 
 from compare import assert_close, first_diverging_layer, first_diverging_step
-from conftest import LAYER_TOL, LOGITS_TOL
+from conftest import GAUGE_OFFSET, LAYER_TOL, LOGITS_TOL
 
 
 def test_token_ids(rust_record, reference_record):
@@ -32,3 +32,8 @@ def test_greedy_ids(rust_record, reference_record):
         f"first divergent greedy step {step}: "
         f"rust {rust_record['greedy_ids']} vs reference {reference_record['greedy_ids']}"
     )
+
+
+def test_gauge(get_rust_record, backend, prompt_name, rust_record):
+    shifted_record = get_rust_record(backend, prompt_name, GAUGE_OFFSET)
+    assert_close("gauge logits", shifted_record["logits"], rust_record["logits"], **LOGITS_TOL)

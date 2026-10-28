@@ -33,6 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut state = State::new(&model, MAX_CTX);
     state.layer_outputs = Some(vec![vec![0.0; hidden_size]; model.cfg.num_hidden_layers]);
 
+    state.position_offset = flag_value("--position-offset").unwrap_or("0".to_string()).parse()?;
+
     let mut pos = 0;
     for &token_id in &token_ids {
         model.forward(&mut state, token_id, pos)?;

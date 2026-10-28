@@ -30,12 +30,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut pos :usize = 0;
     let mut first = true;
 
+    print!("> "); std::io::stdout().flush()?;
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         if line == "/exit" || line == "/quit" { break; }
         if line == "/reset" {
             pos = 0;
             first = true;
+            print!("> "); std::io::stdout().flush()?;
             continue;
         }
 
@@ -43,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         first = false;
         let mut reply: Vec<u32> = Vec::new();
         let mut printed = 0;
+        print!(">> "); std::io::stdout().flush()?;
         for _ in 0..MAX_NEW {
             for &t in &pending {
                 model.forward(&mut state, t, pos)?;
@@ -63,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             model.forward(&mut state, *t, pos)?;
             pos += 1;
         }
+        print!("> "); std::io::stdout().flush()?;
     }
 
     Ok(())

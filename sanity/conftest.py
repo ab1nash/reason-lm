@@ -22,6 +22,7 @@ PROMPTS = {
     ),
 }
 GREEDY_STEPS = 20
+GAUGE_OFFSET = 100  # RoPE index shift for the gauge check
 
 # float32 compute on bf16 weights: expect ~1e-3 drift, not 1e-7
 LOGITS_TOL = {"atol": 1e-3, "rtol": 1e-3}
@@ -45,10 +46,11 @@ def reference_model():
 @pytest.fixture(scope="session")
 def get_rust_record(dump_binary):
     @functools.lru_cache(maxsize=None)
-    def run(backend, prompt_name):
+    def run(backend, prompt_name, position_offset=0):
         result = subprocess.run(
             [str(dump_binary), str(MODEL_DIR), "--backend", backend,
-             "--prompt", PROMPTS[prompt_name], "--greedy-steps", str(GREEDY_STEPS)],
+             "--prompt", PROMPTS[prompt_name], "--greedy-steps", str(GREEDY_STEPS),
+             "--position-offset", str(position_offset)],
             capture_output=True, text=True, check=True,
         )
         return json.loads(result.stdout)

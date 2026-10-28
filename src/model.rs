@@ -19,7 +19,9 @@ pub struct State {
     block_out: Vec<f32>,
     pub logits: Vec<f32>,
     // opt-in probe: residual after each layer, filled by forward when Some
-    pub layer_outputs: Option<Vec<Vec<f32>>>
+    pub layer_outputs: Option<Vec<Vec<f32>>>,
+    // gauge check: added to the RoPE index only, cache rows still use pos
+    pub position_offset: usize
 }
 
 impl State {
@@ -45,7 +47,8 @@ impl State {
             up: zeros(imd_size),
             scores: zeros(max_ctx),
             logits: zeros(cfg.vocab_size),
-            layer_outputs: None
+            layer_outputs: None,
+            position_offset: 0
         } 
     }
 }
@@ -77,10 +80,10 @@ impl Model {
 
             // add position angles to heads
             for head in state.q.chunks_exact_mut(head_dim) {
-                rope(head, pos, cfg.rope_theta);
+                rope(head, pos + state.position_offset, cfg.rope_theta);
             }
             for head in state.k.chunks_exact_mut(head_dim) {
-                rope(head, pos, cfg.rope_theta);
+                rope(head, pos + state.position_offset, cfg.rope_theta);
             }
             ///// cache code
             let kv_row_width = head_dim * num_kv_heads; // 64 * 2
