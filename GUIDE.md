@@ -1053,131 +1053,20 @@ Done when
 Why
 
 - Goal of project. CPU code gives correct answer. GPU gives speed and logic stream integration.
-- CPU 1 token/s. GPU target: many tokens/s.
+- CPU 1 token/s. GPU ceiling ~450 tokens/s single stream (988 MB per token at 448 GB/s). Target ~400.
 
 How
 
-- Upload weights once at startup: `DeviceBuffer::<half::bf16>::from_host(&stream, &slice)`. Keep BF16. Compute in f32 inside kernel.
-- Option: one big buffer + offset table. One allocation. Fewer calls.
-- Activations and KV cache: f32 `DeviceBuffer`, allocated once at max context.
-- Port order, check each vs CPU op on same input:
-  - `linear` (one block per output row, warp-shuffle reduction). Biggest win.
-  - `rmsnorm`
-  - `rope`
-  - silu * up
-  - residual add
-  - attention (one block per head)
-  - final logits (reuse `linear`)
-- Per token: copy only logits (608 KB) back. Sample on CPU first.
-
-Code (upload weights as raw BF16 bits)
-
-Read tensor bytes as `u16` (or `half::bf16`). Keep the bits, convert inside the kernel.
-
-```rust
-use cuda_core::{CudaContext, DeviceBuffer};
-
-let ctx = CudaContext::new(0)?;
-let stream = ctx.default_stream();
-
-// bytes: &[u8] for one tensor, from `st.tensor(name)?.data()`
-let bits: Vec<u16> = bytes
-    .chunks_exact(2)
-    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-    .collect();
-let w_dev = DeviceBuffer::from_host(&stream, &bits)?; // DeviceBuffer<u16>
-```
-
-Add a fn for this next to `read_bf16_vec()` in `weights.rs`: `pub fn load_bits(st: &SafeTensors, name, expect) -> Result<Vec<u16>>`.
-
-Code (first kernel: `linear`, one warp per output row, BF16 weights)
-
-Verified on RTX 3070 with `cargo oxide run`: 896x896 matrix, worst relative error 7.7e-7 vs f32 CPU math.
-
-```rust
-use cuda_core::simt::LaunchConfig;
-use cuda_core::{CudaContext, DeviceBuffer};
-use cuda_device::{DisjointSlice, kernel, thread, warp};
-use cuda_host::cuda_module;
-
-#[cuda_module]
-mod kernels {
-    use super::*;
-
-    /// y = W x + b. One warp per output row. W is BF16 bits, [rows, cols] row-major.
-    #[kernel]
-    pub fn linear(w: &[u16], x: &[f32], bias: &[f32], cols: u32, mut y: DisjointSlice<f32>) {
-        let gid = thread::index_1d().get();
-        let row = gid / 32;
-        let lane = warp::lane_id() as usize;
-        if row >= y.len() {
-            return;
-        }
-        let cols = cols as usize;
-        let mut acc = 0.0f32;
-        let mut c = lane;
-        while c < cols {
-            let wv = f32::from_bits((w[row * cols + c] as u32) << 16);
-            acc += wv * x[c];
-            c += 32;
-        }
-        acc += warp::shuffle_xor_f32(acc, 16);
-        acc += warp::shuffle_xor_f32(acc, 8);
-        acc += warp::shuffle_xor_f32(acc, 4);
-        acc += warp::shuffle_xor_f32(acc, 2);
-        acc += warp::shuffle_xor_f32(acc, 1);
-        if lane == 0 {
-            // SAFETY: each warp writes only its own row, row < y.len()
-            unsafe { *y.get_unchecked_mut(row) = acc + bias[row] };
-        }
-    }
-}
-```
-
-Host side launch and check:
-
-```rust
-let module = kernels::load(&ctx)?;
-let cfg = LaunchConfig {
-    block_dim: (256, 1, 1),
-    grid_dim: ((rows as u32 * 32).div_ceil(256), 1, 1),
-    shared_mem_bytes: 0,
-};
-// SAFETY: one warp per row, buffers cover all accesses.
-unsafe { module.linear(stream.as_ref(), cfg, &w_dev, &x_dev, &b_dev, cols as u32, &mut y_dev)? };
-let y = y_dev.to_host_vec(&stream)?;
-// compare y against ops::linear on the same data with assert_close
-```
-
-Notes on the kernel:
-
-- Lanes read `w[row*cols + lane + 32*i]`. Neighbouring lanes read neighbouring `u16`: coalesced loads.
-- `shuffle_xor` butterfly: after 5 steps every lane holds the full sum.
-- No bias? Pass a zeroed `DeviceBuffer<f32>` of length `rows`.
-- Scalars (`cols: u32`) are plain kernel arguments.
-- Next kernels follow the same shape: `rmsnorm` (reduction over 896 values: shared memory + `sync_threads`), `rope` (one thread per pair), `silu_mul`, `residual_add`, `attention`.
-
-Watch out
-
-- Check VRAM before upload: 1 GB weights + KV cache + scratch << 8 GB. Fine here.
-- f32 KV cache at 2048 tokens = 49 MB read per token, 5% of weight traffic. BF16 halves it. Same bit trick as weights.
-- Upload is slow and blocking if paged host memory. Pinned buffer (`PinnedHostBuffer`) speeds up. Not needed first.
-- Kernels async on a stream. Copy to host synchronizes. Time correctly.
-- BF16 to f32 in kernel: same bit shift trick, or `cuda-device` convert functions.
-- Reduction needs `sync_threads` and shared memory. Wrong sync = race. Use `compute-sanitizer racecheck`.
-- Bounds: guard `if idx < n` in every kernel. Launch grid rounds up.
-- After toolkit change: delete `target/`. Stale PTX causes `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`.
-- cuda-oxide wants pinned nightly. See `rust-toolchain.toml`.
-- Keep `Cargo.lock`. A fresh lock resolves a newer cuda-oxide whose `cuda-core` 0.4 clashes with `cuda-core = "0.3.1"`. Symptom: "multiple different versions of crate `cuda_core`".
-
-Rust design
-
-- Trait or enum `Backend { Cpu, Gpu }` per op, or separate `GpuModel` mirroring `Model`.
-- Keep CPU `ops.rs` untouched. Tests call both, compare.
-- Wrap `DeviceBuffer` + shape in `GpuMatrix`. Same idea as CPU `Matrix`.
-- `unsafe` only at kernel load and launch. Comment the safety contract. Keep `unsafe` blocks tiny.
-- Reuse kernel launch config via `prepare_*`. Geometry checked once.
-- Errors: wrap `DriverError` in own error enum.
+- Full guide: [GPU_GUIDE.md](GPU_GUIDE.md). Reading map first, then Steps 10.0 to 10.14.
+- Order: toolchain, speed of light, memory layout, elementwise, reductions, GEMV, decode attention, full forward, graphs, fusion, batched prefill, batched decode.
+- BF16 weight upload: 10.3. First `linear` kernel (verified on the 3070): 10.6.
+- CPU `ops.rs` stays untouched. Oracle for every kernel.
+- CPU-only build stays possible. GPU code sits behind a `gpu` cargo feature, off by default:
+  - `Cargo.toml`: `[features] gpu = ["dep:cuda-device", "dep:cuda-host", "dep:cuda-core"]`. Those three deps `optional = true`.
+  - `lib.rs`: `#[cfg(feature = "gpu")] pub mod gpu;`
+  - `chat.rs`, `dump.rs`: GPU branch under `#[cfg(feature = "gpu")]`. Without it, `--gpu` / `--backend gpu` prints "built without gpu" and exits.
+  - `tests/gpu_*.rs`: `#![cfg(feature = "gpu")]` at the top.
+  - `cargo build` / `cargo test` = CPU only, no CUDA needed. `cargo oxide build --features gpu` = both backends.
 
 Done when
 
@@ -1185,6 +1074,7 @@ Done when
 - [ ] `racecheck` clean on shared-memory kernels.
 - [ ] `nvidia-smi` memory jump ~ weights bytes.
 - [ ] Full chat on GPU gives same greedy text as CPU.
+- [ ] `cargo build` and `cargo test` without features still pass, CPU only.
 
 ## Step 11: Measure and clean up
 
@@ -1194,7 +1084,7 @@ Why
 
 How
 
-- Time tokens/s. Time per layer. Use Nsight Compute for kernels.
+- Time tokens/s. Time per layer. Kernel profiling: [GPU_GUIDE.md](GPU_GUIDE.md) Step 10.13.
 - Expect `linear` to dominate. Memory-bound: bytes moved / bandwidth = lower bound. RTX 3070 ~448 GB/s, 1 GB weights, so ceiling ~400 tokens/s.
 - Then: fuse small ops, batch prompt prefill, tile matmul.
 - Batched prefill and batched decode are not optional. Logic stream solves between layers of a batched prefill. Eval needs ~54k items: ~15 h single stream, < 1 h at batch 32.
