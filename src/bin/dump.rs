@@ -35,10 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     state.position_offset = flag_value("--position-offset").unwrap_or("0".to_string()).parse()?;
 
-    let mut pos = 0;
     for &token_id in &token_ids {
-        model.forward(&mut state, token_id, pos)?;
-        pos += 1;
+        model.forward(&mut state, token_id)?;
     }
     let prompt_logits = state.logits.clone();
     let layer_outputs = state.layer_outputs.take().unwrap();
@@ -50,8 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for _ in 0..greedy_steps {
         let next = sampler.sample(&mut state.logits);
         greedy_ids.push(next);
-        model.forward(&mut state, next, pos)?;
-        pos += 1;
+        model.forward(&mut state, next)?;
     }
 
     let record = serde_json::json!({

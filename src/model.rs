@@ -18,6 +18,8 @@ pub struct State {
     // common store for mlp or attn block
     block_out: Vec<f32>,
     pub logits: Vec<f32>,
+    // tokens already in the KV cache, i.e. the position of the next token
+    pub position: usize,
     // opt-in probe: residual after each layer, filled by forward when Some
     pub layer_outputs: Option<Vec<Vec<f32>>>,
     // gauge check: added to the RoPE index only, cache rows still use pos
@@ -47,6 +49,7 @@ impl State {
             up: zeros(imd_size),
             scores: zeros(max_ctx),
             logits: zeros(cfg.vocab_size),
+            position: 0,
             layer_outputs: None,
             position_offset: 0
         } 
@@ -56,8 +59,9 @@ impl State {
 
 impl Model {
 
-    // forward pass for one token at position _pos_
-    pub fn forward(&self, state: &mut State, token_id: u32, pos: usize) -> Result<()> {
+    // forward pass for one token at state.position, then advances it
+    pub fn forward(&self, state: &mut State, token_id: u32) -> Result<()> {
+        let pos = state.position;
         if pos >= state.max_ctx {
             return Err(Error::OutOfBounds(format!("pos {pos} is over max context {}", state.max_ctx)));
         }
@@ -144,6 +148,7 @@ impl Model {
         // norm and build final logits for this token
         rmsnorm(&mut state.scratch_residual, &state.residual, &self.final_norm, cfg.rms_norm_eps);
         linear(&mut state.logits, &self.token_embeddings, None, &state.scratch_residual);
+        state.position += 1;
         
         Ok(())
     }

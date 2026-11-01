@@ -15,25 +15,28 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 struct Session<'a> {
     model: &'a Model,
+    tokenizer: &'a Tokenizer,
     state: State,
-    // Number of tokens already in the KV cache, i.e. the position of the next token.
-    cache_position: usize,
 }
 
 impl Session<'_> {
-    // Runs tokens through the model one by one, filling the KV cache and advancing cache_position.
+    // Runs tokens through the model one by one, filling the KV cache.
     fn feed_tokens(&mut self, token_ids: &[u32]) -> Result<(), BoxError> {
         for &token_id in token_ids {
-            self.model.forward(&mut self.state, token_id, self.cache_position)?;
-            self.cache_position += 1;
+            self.model.forward(&mut self.state, token_id)?;
         }
         Ok(())
+    }
+
+    fn feed_text(&mut self, text: &str) -> Result<(), BoxError> {
+        let encoding = self.tokenizer.encode(text, false)?;
+        self.feed_tokens(encoding.get_ids())
     }
     
     // Wraps one user message in the right format. The system prompt is only needed on the first turn,
     // later turns reuse it from the KV cache.
     fn build_turn(&self, user_message: &str) -> String {
-        let system_prefix = if self.cache_position == 0 { format!("<|im_start|>system\n{SYSTEM}<|im_end|>\n") } else { String::new() };
+        let system_prefix = if self.state.position == 0 { format!("<|im_start|>system\n{SYSTEM}<|im_end|>\n") } else { String::new() };
         format!("{system_prefix}<|im_start|>user\n{user_message}<|im_end|>\n<|im_start|>assistant\n")
     }
 }
@@ -50,7 +53,7 @@ fn main() -> Result<(), BoxError> {
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
     let end_token_ids = ["<|im_end|>", "<|endoftext|>"].map(|token_text| tokenizer.token_to_id(token_text).unwrap());
 
-    let mut session = Session { model: &model, state: State::new(&model, MAX_CTX), cache_position: 0 };
+    let mut session = Session { model: &model, tokenizer: &tokenizer, state: State::new(&model, MAX_CTX) };
     let mut sampler = Sampler::new(4431452);
     if std::env::args().any(|arg| arg =="--greedy" || arg == "-g") {
         sampler.temperature = 0.0;
@@ -63,16 +66,17 @@ fn main() -> Result<(), BoxError> {
         if input_line == "/exit" || input_line == "/quit" { break; }
         if input_line == "/reset" {
             // Forget the conversation: restart the cache and send the system prompt again.
-            session.cache_position = 0;
+            session.state.position = 0;
             print_sth(">")?;
             continue;
         }
 
-        let prompt_encoding = tokenizer.encode(session.build_turn(&input_line), false)?;
-        let mut reply_token_ids: Vec<u32> = Vec::new();
+        // 1. Prefill: run the whole prompt through the model, filling the KV cache.
+        session.feed_text(&session.build_turn(&input_line))?;
+
+        // 2. Decode: sample one token at a time, print it, and feed it back in.
+        let mut reply_token_ids = Vec::new();
         let mut printed_bytes = 0;
-        session.feed_tokens(prompt_encoding.get_ids())?;
-        
         print_sth(">>")?;
         for _ in 0..MAX_REPLY_TOKENS {
             let sampled_token_id = sampler.sample(&mut session.state.logits);
@@ -91,8 +95,7 @@ fn main() -> Result<(), BoxError> {
         println!();
 
         // Close the assistant turn in the cache so the next user turn starts cleanly.
-        let end_turn_enc = tokenizer.encode("<|im_end|>\n", false)?;
-        session.feed_tokens(end_turn_enc.get_ids())?;
+        session.feed_text("<|im_end|>\n")?;
 
         print_sth(">")?;
     }
