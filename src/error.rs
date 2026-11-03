@@ -19,6 +19,18 @@ pub enum Error {
     OutOfBounds(String),
     #[error("safetensors: {0}")]
     SafeTensors(#[from] safetensors::SafeTensorError),
+    #[cfg(feature = "gpu")]
+    #[error("cuda: {0}")]
+    Cuda(#[from] cuda_core::DriverError),
+    #[cfg(feature = "gpu")]
+    #[error("cuda module: {0}")]
+    CudaModule(#[from] cuda_host::EmbeddedModuleError),
+    #[cfg(feature = "gpu")]
+    #[error("cuda graph: {0}")]
+    Graph(String),
+    #[cfg(feature = "gpu")]
+    #[error("cublasLt: {0}")]
+    Cublas(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

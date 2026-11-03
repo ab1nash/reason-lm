@@ -67,7 +67,7 @@ impl Config {
     /// values become 14 chunks of 64:
     ///
     /// ```
-    /// # use loader::config::Config;
+    /// # use reason_lm::config::Config;
     /// # let config: Config = serde_json::from_str(r#"{
     /// #     "model_type": "qwen2", "vocab_size": 151936, "tie_word_embeddings": true,
     /// #     "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "hidden_size": 896,
@@ -99,7 +99,7 @@ impl Config {
     /// share KV head 0 and query heads 7 to 13 share KV head 1:
     ///
     /// ```
-    /// # use loader::config::Config;
+    /// # use reason_lm::config::Config;
     /// # let config: Config = serde_json::from_str(r#"{
     /// #     "model_type": "qwen2", "vocab_size": 151936, "tie_word_embeddings": true,
     /// #     "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "hidden_size": 896,

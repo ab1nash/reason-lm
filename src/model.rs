@@ -15,11 +15,11 @@ pub struct State {
     scores: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
-    // common store for mlp or attn block
     block_out: Vec<f32>,
     pub logits: Vec<f32>,
     // tokens already in the KV cache, i.e. the position of the next token
     pub position: usize,
+    // ------------for tests------------
     // opt-in probe: residual after each layer, filled by forward when Some
     pub layer_outputs: Option<Vec<Vec<f32>>>,
     // gauge check: added to the RoPE index only, cache rows still use pos
@@ -145,7 +145,7 @@ impl Model {
             }
         }
 
-        // norm and build final logits for this token
+        // norm and build final logits
         rmsnorm(&mut state.scratch_residual, &state.residual, &self.final_norm, cfg.rms_norm_eps);
         linear(&mut state.logits, &self.token_embeddings, None, &state.scratch_residual);
         state.position += 1;

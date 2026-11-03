@@ -1,10 +1,10 @@
 // often the third file, after library and error handling are set
-use loader::config::Config;
-use loader::weights::Model;
-use loader::model::State;
+use reason_lm::config::Config;
+use reason_lm::weights::Model;
+use reason_lm::model::State;
 use safetensors::SafeTensors;
 use std::{path::Path};
-use loader::error::Result;
+use reason_lm::error::Result;
 // use rand::RngExt;
 
 use tokenizers::Tokenizer;

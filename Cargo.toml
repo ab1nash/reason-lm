@@ -1,15 +1,26 @@
 [package]
-name = "loader"
+name = "reason-lm"
 version = "0.1.0"
 edition = "2024"
 
 [workspace]
 
+[features]
+gpu = ["dep:cuda-device", "dep:cuda-host", "dep:cuda-core"]
+cublas-baseline = ["gpu"]
+
+[[bin]]
+name = "gpu_bench"
+required-features = ["gpu"]
+
+[[bin]]
+name = "gemm_baseline"
+required-features = ["cublas-baseline"]
+
 [dependencies]
-cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git" }
-cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git" }
-# Shared host-side runtime, published from NVlabs/cutile-rs.
-cuda-core = "0.3.1"
+cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }
+cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }
+cuda-core = { version = "0.3.1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokenizers = "0.23"
@@ -17,3 +28,4 @@ safetensors = "0.8.0"
 thiserror = "2.0.21"
 rand = "0.10.3"
 half = "2.7.1"
+chrono = "0.4.45"

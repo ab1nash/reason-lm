@@ -21,3 +21,6 @@ __pycache__/
 *.log
 *.bin
 *.safetensors
+
+/profiles/*
+!/profiles/*.py

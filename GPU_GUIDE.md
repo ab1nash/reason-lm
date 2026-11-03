@@ -1,23 +1,22 @@
 # Guide, Step 10: Qwen2.5-0.5B-Instruct on GPU (cuda-oxide)
 
-Continuation of [GUIDE.md](GUIDE.md). Assumes Steps 0 to 9 are done: CPU engine works, fixtures in `sanity/` pass. This file is Step 10, split into 10.0 to 10.14. After 10.14, continue with GUIDE Step 11.
-Plan: port the CPU engine op by op to cuda-oxide, then push each kernel toward the hardware limit. CPU `ops.rs` = oracle for every kernel. BF16 weights only, no quantization: tiny model, accuracy matters.  
-Assumes Rust knowledge. Assumes no cuda-oxide and no CUDA.  
+Continuation of [GUIDE.md](GUIDE.md). Assumes Steps 0 to 9 are done.
+
+ Plan: port the CPU engine op by op to cuda-oxide, then push each kernel toward the hardware limit. CPU `ops.rs` = oracle for every kernel. BF16 weights only, no quantization: tiny model, accuracy matters.  
+Assumes Rust knowledge. Assumes no familiarity with cuda-oxide or CUDA.  
 Each step has: Why, Files, How, What to do, Hardware map, Rust to GPU, Watch out, Rust design, Break it, Check yourself, Done when.  
 Code: every step has drafted code, marked `(draft)`. Drafts are not compiled or run. Run them, fix what breaks, compare with the CPU op. Blocks marked "Verified on RTX 3070" already ran.  
 Break it: small deliberate bugs with the symptom to expect. Do them once the step passes; put the code back after.  
 Check yourself: one or two questions per step, answer folded.
 
-## Numbers used throughout
-
-GPU: RTX 3070 (GA104, sm_86)
+## GPU: RTX 3070 (GA104, sm_86)
 
 - 46 SMs. Per SM: 4 partitions, 128 FP32 lanes, 4 tensor cores, 64K 32-bit registers, up to 1536 threads (48 warps), up to 16 blocks.
 - Per SM: 128 KB L1 + shared memory combined. Shared up to 100 KB per SM, 48 KB per block by default, 99 KB with opt-in. 32 banks x 4 B.
 - L2 4 MB. DRAM 8 GB GDDR6, 448 GB/s.
 - FP32: ~20 TFLOPS. BF16 tensor cores with f32 accumulate: ~40 TFLOPS (dense).
 
-Model (from `config.json`, never hard-code)
+Model - Qwen2.5-0.5B-Instruct (from `config.json`)
 
 - hidden 896, 14 q heads, 2 kv heads, head_dim 64, group 7, intermediate 4864, 24 layers, vocab 151936.
 - Per layer: q, o `[896, 896]`; k, v `[128, 896]`; gate, up `[4864, 896]`; down `[896, 4864]`. 14.9M params = 29.8 MB BF16.
@@ -27,26 +26,28 @@ Model (from `config.json`, never hard-code)
 
 One number follows you through the whole guide: decode tok/s in real chat. Each milestone appends a row to `scoreboard.csv`; `scoreboard` prints the best run per label as a log-scale bar chart next to the speed of light. Record the CPU row today, before any GPU code.
 
-| label | recorded at | how |
-|---|---|---|
-| `cpu` | now | `chat` without flags |
-| `10.6-hybrid` | 10.6 | `chat --hybrid`: CPU forward, GPU GEMVs |
-| `10.8-unfused` | 10.8 | `chat --gpu` |
-| `10.9-graph` | 10.9 | `chat --gpu` (graph replay) |
-| `10.10-fused` | 10.10 | `chat --gpu` |
-| `10.11-prefill` | 10.11 | `chat --gpu` (decode unchanged; time to first token drops) |
-| `bench-batch32` | 10.12 | `gpu_bench` end-to-end (aggregate tok/s over 32 rows) |
-| `10.14-persistent` | 10.14 | `gpu_bench` decode row with `enqueue_token_persistent` |
+
+| label              | recorded at | how                                                        |
+| ------------------ | ----------- | ---------------------------------------------------------- |
+| `cpu`              | now         | `chat` without flags                                       |
+| `10.6-hybrid`      | 10.6        | `chat --hybrid`: CPU forward, GPU GEMVs                    |
+| `10.8-unfused`     | 10.8        | `chat --gpu`                                               |
+| `10.9-graph`       | 10.9        | `chat --gpu` (graph replay)                                |
+| `10.10-fused`      | 10.10       | `chat --gpu`                                               |
+| `10.11-prefill`    | 10.11       | `chat --gpu` (decode unchanged; time to first token drops) |
+| `bench-batch32`    | 10.12       | `gpu_bench` end-to-end (aggregate tok/s over 32 rows)      |
+| `10.14-persistent` | 10.14       | `gpu_bench` decode row with `enqueue_token_persistent`     |
+
 
 Same prompt every time, greedy, so rows compare:
 
 ```bash
 echo "Write a 200 word story about a lighthouse keeper." | \
-  cargo oxide run --release --features gpu --bin chat -- ../models/qwen2.5-0.5b-instruct --greedy --gpu --scoreboard 10.8-unfused
+  cargo oxide run --features gpu --bin chat -- ../models/qwen2.5-0.5b-instruct --greedy --gpu --scoreboard 10.8-unfused
 cargo run --release --bin scoreboard -- ../models/qwen2.5-0.5b-instruct
 ```
 
-Code (`src/scoreboard.rs`, draft: host only, works in the CPU build)
+Code (`src/scoreboard.rs)`
 
 ```rust
 //! Decode speed per milestone. Appends to scoreboard.csv in the working directory.
@@ -95,7 +96,7 @@ pub fn print_scoreboard(ceiling_tokens_per_second: f32) -> Result<()> {
 }
 ```
 
-Code (`src/bin/scoreboard.rs`, draft)
+Code (`src/bin/scoreboard.rs`)
 
 ```rust
 use std::path::PathBuf;
@@ -113,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-Code (`src/bin/chat.rs` change, draft: time each reply, record on request)
+Code (`src/bin/chat.rs`)
 
 ```rust
 use std::time::Instant;
@@ -227,7 +228,7 @@ reason-lm/
   sanity/conftest.py      update (10.8): `BACKENDS = ["cpu", "gpu"]`
 ```
 
-Kernel module tree inside `src/gpu/kernels.rs` (one sub-module per step):
+Kernel module tree inside `src/gpu/kernels/mod.rs` (one sub-module per step):
 
 ```text
 ops                       #[cuda_module] root, no kernels
@@ -256,7 +257,7 @@ cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true 
 cuda-core = { version = "0.3.1", optional = true }
 ```
 
-Code (`src/lib.rs` addition, draft)
+Code (`src/lib.rs`)
 
 ```rust
 #[cfg(feature = "gpu")]
@@ -269,7 +270,7 @@ Code (`src/gpu/mod.rs`, first version; add a line when a step creates the file)
 pub mod kernels;
 ```
 
-Code (`src/gpu/kernels.rs`, draft skeleton; each step adds one inline sub-module)
+Code (`src/gpu/kernels/mod.rs`, draft skeleton; each step adds one inline sub-module)
 
 ```rust
 // Every kernel lives inline in this one tree: #[cuda_module] only sees inline module bodies.
@@ -315,12 +316,12 @@ Break it
 Check yourself
 
 - Why mirror CPU files (`gpu/model.rs` next to `model.rs`) instead of one trait with two backends?
-  <details><summary>Answer</summary>Two similar files compare line by line. A trait would hide the difference you are debugging behind dispatch, and the GPU side needs extra arguments (kernels, stream) anyway.</details>
+AnswerTwo similar files compare line by line. A trait would hide the difference you are debugging behind dispatch, and the GPU side needs extra arguments (kernels, stream) anyway.
 
 Done when
 
-- [ ] Scoreboard: `cpu` row recorded.
-- [ ] `cargo oxide build` passes with `gpu/mod.rs` and an empty `ops` module.
+- [x] Scoreboard: `cpu` row recorded.
+- [x] `cargo oxide build` passes with `gpu/mod.rs` and an empty `ops` module.
 - [ ] Each new file has one clear job in one sentence.
 
 ## Step 10.1: Toolchain, execution model, first kernel
@@ -332,7 +333,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`elementwise::residual_add`).
+- Update: `src/gpu/kernels/mod.rs` (`elementwise::residual_add`).
 - New: `tests/common/mod.rs` (`assert_close` from Step 9, `random_vec(len, seed)`), `tests/gpu_ops.rs`.
 
 How
@@ -370,17 +371,17 @@ block 3   elements 768 .. 895 live, threads 896 .. 1023 idle  (get_mut -> None: 
 
 Rust to GPU (running list, later steps extend it)
 
-- `#[kernel]` fn = PTX `.entry`. Helper fns it calls = device functions, inlined.
-- `&[T]` argument = read-only `.global` pointer + length. Indexing with `[]` is bounds-checked.
-- `DisjointSlice<T>` = output split so each thread writes only its own element. `get_mut(thread::index_1d())` returns `None` past the end: no `unsafe`. `get_unchecked_mut` needs `unsafe` and a stated contract.
-- `thread::index_1d()` = `blockIdx.x * blockDim.x + threadIdx.x`. `thread::threadIdx_x()` = `threadIdx.x`. `warp::lane_id()` = `%laneid`.
-- Scalars (`cols: u32`) = `.param` kernel arguments.
-- `LaunchConfig { grid_dim, block_dim, shared_mem_bytes }` = `<<<grid, block, smem>>>`.
-- `#[cuda_module]` = PTX embedded in the binary + typed `load` + one launch method per kernel.
-- Host: `CudaContext::new(0)`, `default_stream()`, `DeviceBuffer::from_host`, `to_host_vec` (blocks until done). Launches are async on the stream.
-- Not in kernels: heap (`Box`, `Vec`), `String`, `dyn Trait`. Panic = trap: the launch dies. Debug with `gpu_printf!`.
+- `#[kernel]` marks the function the host launches. Helper functions it calls are inlined into it.
+- A `&[T]` argument is a read-only slice in GPU memory. Indexing with `[]` is bounds-checked.
+- `DisjointSlice<T>` is the output: each thread gets access to only its own element. `get_mut(thread::index_1d())` returns `None` for threads past the end, so no `unsafe` is needed.
+- `thread::index_1d()` is the thread's global position: `blockIdx.x * blockDim.x + threadIdx.x`.
+- Scalars such as `cols: u32` are passed by value.
+- `LaunchConfig { grid_dim, block_dim, shared_mem_bytes }` sets blocks, threads per block, and shared memory per block (CUDA's `<<<grid, block, smem>>>`).
+- `#[cuda_module]` embeds the compiled kernels in the binary and generates a typed `load` and one launch method per kernel.
+- Host side: `CudaContext::new(0)`, `default_stream()`, `DeviceBuffer::from_host`, `to_host_vec`. Launches are asynchronous; only `to_host_vec` waits for the GPU.
+- Kernels cannot use `Box`, `Vec`, `String`, or `dyn Trait`. A panic kills the launch. Debug with `gpu_printf!`.
 
-Code (`src/gpu/kernels.rs`, `elementwise` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `elementwise` module, draft)
 
 ```rust
     pub mod elementwise {
@@ -538,15 +539,15 @@ Break it
 Check yourself
 
 - 896 elements, 256 threads per block: how many blocks, and how many threads do nothing?
-  <details><summary>Answer</summary>4 blocks = 1024 threads; 128 idle threads, all in the last block.</details>
+Answer4 blocks = 1024 threads; 128 idle threads, all in the last block.
 - Why can this test demand exact equality while the rest use tolerances?
-  <details><summary>Answer</summary>One f32 add per element, same operands, same rounding on both sides. Any kernel that sums several values in a different order loses that.</details>
+AnswerOne f32 add per element, same operands, same rounding on both sides. Any kernel that sums several values in a different order loses that.
 
 Done when
 
-- [ ] `residual_add_matches_cpu` passes (exact).
+- [x] `residual_add_matches_cpu` passes (exact).
 - [ ] Can point at `.entry`, `ld.global`, `st.global` in its PTX.
-- [ ] Rough launch cost written down: ___ µs.
+- [x] Rough launch cost written down: 1.23 µs.
 
 ## Step 10.2: Speed of light and bench harness
 
@@ -559,7 +560,7 @@ Why
 Files
 
 - New: `src/gpu/bench.rs`, `src/bin/gpu_bench.rs`, `src/bin/gemm_baseline.rs`, `build.rs`.
-- Update: `src/gpu/kernels.rs` (`bench::copy_f32`, `bench::empty`), `src/gpu/mod.rs` (`pub mod bench;`), `Cargo.toml`.
+- Update: `src/gpu/kernels/mod.rs` (`bench::copy_f32`, `bench::empty`), `src/gpu/mod.rs` (`pub mod bench;`), `Cargo.toml`.
 
 How
 
@@ -595,7 +596,7 @@ What to do
   - Shapes: qkv `[1152, 896]`, o `[896, 896]`, gate_up `[9728, 896]`, down `[896, 4864]`, logits `[151936, 896]`. Each at M = 1, 32, 512. Print µs, GB/s, TFLOPS.
 7. Paste both tables into this step.
 
-Code (`src/gpu/kernels.rs`, `bench` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `bench` module, draft)
 
 ```rust
     pub mod bench {
@@ -952,15 +953,52 @@ Break it
 Check yourself
 
 - Why does `copy_f32` count 2 x the buffer size as bytes moved?
-  <details><summary>Answer</summary>Every element is read once from `source` and written once to `destination`.</details>
+AnswerEvery element is read once from `source` and written once to `destination`.
 - Batch-1 decode on a GPU with twice the FLOPs and the same 448 GB/s: how much faster?
-  <details><summary>Answer</summary>About the same. Batch-1 decode does ~1 FLOP per weight byte, far below the ~90 FLOP/byte ridge, so bandwidth sets the speed.</details>
+AnswerAbout the same. Batch-1 decode does ~1 FLOP per weight byte, far below the ~90 FLOP/byte ridge, so bandwidth sets the speed.
 
 Done when
 
-- [ ] `gpu_bench` prints bytes per token and ceiling tok/s from `Config`.
-- [ ] Launch cost: ___ µs. Copy bandwidth: ___ GB/s.
-- [ ] cuBLASLt table for all shapes at M = 1, 32, 512.
+- [x] `gpu_bench` prints bytes per token and ceiling tok/s from `Config`.
+- [x] Launch cost: 1.23 µs. Copy bandwidth: 349 GB/s (event timing); ~407 GB/s, 93.6% DRAM under `ncu`.
+- [x] cuBLASLt table for all shapes at M = 1, 32, 512.
+
+Measured on RTX 3070
+
+```text
+weights per token: 987.9 MB, KV at 2048: 25.2 MB
+ceiling: 2.21 ms/token = 453 tok/s
+launch cost: 1.23 µs
+copy_f32 256 MB                     1534.40 µs    349.9 GB/s  100.0%
+```
+
+```text
+shape          M         µs      GB/s   TFLOPS
+qkv            1       9.93     208.5     0.21
+qkv           32       9.27     244.9     7.13
+qkv          512      43.84     121.8    24.11
+o              1       7.05     228.5     0.23
+o             32       8.82     201.5     5.82
+o            512      57.80      75.4    14.22
+gate_up        1      46.03     379.6     0.38
+gate_up       32      67.07     279.3     8.32
+gate_up      512     304.03     125.9    29.36
+down           1      24.77     352.4     0.35
+down          32      33.02     276.8     8.45
+down         512     171.98      90.3    25.95
+logits         1     763.24     357.5     0.36
+logits        32     813.56     358.6    10.71
+logits       512    3980.19     146.8    35.02
+```
+
+Observations
+
+- `copy_f32` under `ncu --set roofline`: 1.32 ms, DRAM throughput 93.6%, compute 18%. On the memory roof; the event-timed 349 GB/s understates it.
+- cuBLASLt `logits` M = 1 (357 GB/s, 272 MB, no L2 help) beats the copy number. Treat copy as a floor for 100%, not the roof.
+- cuBLASLt qkv M = 1: CUTLASS `wmma` 32x32 tile, grid 8x5 = 40 blocks of 128 threads, 0.43 waves, DRAM 55%. Too few bytes in flight. Small batch-1 shapes (qkv, o, down) are where a hand GEMV (10.6) can win.
+- M = 1 to 32 is nearly free (qkv 9.9 to 9.3 µs, logits 763 to 814 µs for 32x the work): memory-bound. Case for 10.12.
+- M = 512 crosses the ridge: logits 35 TFLOPS, ~87% of tensor peak. `o` stays at 14 TFLOPS: too small to fill 46 SMs.
+- Profiling: `ncu` is `/usr/local/cuda/bin/ncu`, needs `sudo -E` (driver `RmProfilingAdminOnly: 1`), writes `.ncu-repz`. Use `--filter-mode per-launch-config --launch-skip 3 --launch-count 1` for one launch per shape; plain `--launch-count` only reaches the first shape. Launch cost reads ~21 µs under `ncu`: profiler overhead.
 
 ## Step 10.3: Upload weights, allocate GPU state
 
@@ -1282,9 +1320,9 @@ Break it
 Check yourself
 
 - Why one arena for all weights instead of one `DeviceBuffer` per matrix?
-  <details><summary>Answer</summary>One allocation, fixed addresses for graphs (10.9), and full control of alignment. Every kernel takes the same arena plus an offset.</details>
+AnswerOne allocation, fixed addresses for graphs (10.9), and full control of alignment. Every kernel takes the same arena plus an offset.
 - Why are weights `u16` on the device, not `half::bf16`?
-  <details><summary>Answer</summary>`DeviceBuffer<T>` needs `T: DeviceCopy`, implemented only for primitives, and the orphan rule forbids implementing a foreign trait for a foreign type. The kernel only needs the bits anyway.</details>
+Answer`DeviceBuffer` needs `T: DeviceCopy`, implemented only for primitives, and the orphan rule forbids implementing a foreign trait for a foreign type. The kernel only needs the bits anyway.
 
 Done when
 
@@ -1300,7 +1338,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`elementwise::embed_lookup`, `silu_mul`, `rope`, `kv_write`), `src/gpu/model.rs` (fill RoPE table in `GpuState::new`), `tests/gpu_ops.rs`.
+- Update: `src/gpu/kernels/mod.rs` (`elementwise::embed_lookup`, `silu_mul`, `rope`, `kv_write`), `src/gpu/model.rs` (fill RoPE table in `GpuState::new`), `tests/gpu_ops.rs`.
 
 What to do
 
@@ -1324,7 +1362,7 @@ Rust to GPU
 - `f32::exp` in a kernel: check what it lowers to (libdevice or fast approximation). Example `libdevice_math`.
 - `pos: u32` = plain `.param` argument (until 10.9 moves it to device memory).
 
-Code (`src/gpu/kernels.rs`, add to `elementwise`, draft)
+Code (`src/gpu/kernels/mod.rs`, add to `elementwise`, draft)
 
 ```rust
         use cuda_device::convert;
@@ -1536,9 +1574,9 @@ Break it
 Check yourself
 
 - Why does `rope` take `pos + position_offset` while `kv_write` takes plain `pos`?
-  <details><summary>Answer</summary>The gauge check (Step 9) shifts the rotation index but keeps the storage row. Same split as the CPU `State::position_offset`.</details>
+AnswerThe gauge check (Step 9) shifts the rotation index but keeps the storage row. Same split as the CPU `State::position_offset`.
 - Every kernel in this step takes about the same time, whatever its size. Why?
-  <details><summary>Answer</summary>Each moves a few KB: nanoseconds of work. The ~3 µs launch dominates. Fusion (10.10) is the fix, not faster kernels.</details>
+AnswerEach moves a few KB: nanoseconds of work. The ~3 µs launch dominates. Fusion (10.10) is the fix, not faster kernels.
 
 Done when
 
@@ -1554,8 +1592,8 @@ Why
 
 Files
 
-- New: `src/gpu/device.rs` (`warp_sum`, `warp_max`, `block_sum`, `block_max`).
-- Update: `src/gpu/mod.rs` (`pub mod device;`), `src/gpu/kernels.rs` (`reduce::rmsnorm`, `softmax`, `argmax`), `tests/gpu_ops.rs`.
+- New: `src/gpu/kernels/device.rs` (`warp_sum`, `warp_max`, `block_sum`, `block_max`).
+- Update: `src/gpu/mod.rs` (`pub mod device;`), `src/gpu/kernels/mod.rs` (`reduce::rmsnorm`, `softmax`, `argmax`), `tests/gpu_ops.rs`.
 
 How
 
@@ -1602,7 +1640,7 @@ Rust to GPU
 - `DynamicSharedArray` = `extern __shared__`. Size set by `shared_mem_bytes` at launch.
 - `warp::redux_sync_*` (`redux.sync`): integer add, min, max only. Float sums use shuffles.
 
-Code (`src/gpu/device.rs`, draft)
+Code (`src/gpu/kernels/device.rs`, draft)
 
 ```rust
 //! Device helpers called from kernels. Plain fns, inlined into each kernel that calls them.
@@ -1722,12 +1760,12 @@ pub unsafe fn block_argmax(value: f32, index: u32, partial_values: *mut f32, par
 - `cuda_device::warp::reduce_sum_f32` exists and does the same butterfly. Written by hand here to see it; swap in the built-in later and diff the PTX.
 - `block_sum` ends with a barrier. Softmax calls `block_max` then `block_sum` on the same slots; without it a fast warp overwrites a slot a slow warp still reads.
 
-Code (`src/gpu/kernels.rs`, `reduce` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `reduce` module, draft)
 
 ```rust
     pub mod reduce {
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
-        use crate::gpu::device::{MAX_WARPS, block_argmax, block_max, block_sum};
+        use crate::gpu::kernels::device::{MAX_WARPS, block_argmax, block_max, block_sum};
 
         /// output = input * weight / rms(input). One block per row, rows = grid size.
         #[kernel]
@@ -1913,9 +1951,9 @@ Break it
 Check yourself
 
 - In `block_sum`, every warp reduces the 8 partials, not just warp 0. What does that save?
-  <details><summary>Answer</summary>Warp 0 would have to write the total back to shared memory, followed by another barrier so everyone can read it. Redundant work in 7 warps is cheaper than a barrier.</details>
+AnswerWarp 0 would have to write the total back to shared memory, followed by another barrier so everyone can read it. Redundant work in 7 warps is cheaper than a barrier.
 - Why can't RMSNorm match the CPU exactly?
-  <details><summary>Answer</summary>The CPU sums squares left to right; the GPU sums in a tree. Float addition is not associative, so the totals differ in the last bits.</details>
+AnswerThe CPU sums squares left to right; the GPU sums in a tree. Float addition is not associative, so the totals differ in the last bits.
 
 Done when
 
@@ -1931,7 +1969,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`gemv::linear` and ladder rungs), `src/bin/gpu_bench.rs` (GEMV table), `tests/gpu_ops.rs`, `src/bin/chat.rs` (`--hybrid`).
+- Update: `src/gpu/kernels/mod.rs` (`gemv::linear` and ladder rungs), `src/bin/gpu_bench.rs` (GEMV table), `tests/gpu_ops.rs`, `src/bin/chat.rs` (`--hybrid`).
 - New: `src/gpu/hybrid.rs` (payoff demo, deleted after 10.8).
 
 How
@@ -1985,7 +2023,7 @@ Rust to GPU
 - Output: lane 0 writes `output[row]` with `get_unchecked_mut`. `unsafe`: each warp owns its row.
 - Launch: raw `LaunchConfig` (unsafe) while laddering. `#[launch_contract]` + `prepare_linear` once the geometry is fixed.
 
-Code (`src/gpu/kernels.rs`, rung 2: one warp per output row, BF16 weights)
+Code (`src/gpu/kernels/mod.rs`, rung 2: one warp per output row, BF16 weights)
 
 Verified on RTX 3070 with `cargo oxide run` (as a standalone module): 896x896 matrix, worst relative error 7.7e-7 vs f32 CPU math. Variable names since aligned with the naming rules.
 
@@ -2052,7 +2090,7 @@ Notes on the kernel:
 - `shuffle_xor` butterfly: after 5 steps every lane holds the full sum.
 - No bias? Pass a zeroed `DeviceBuffer<f32>` of length `rows`.
 
-Code (`src/gpu/device.rs` additions, draft)
+Code (`src/gpu/kernels/device.rs` additions, draft)
 
 ```rust
 use cuda_device::DynamicSharedArray;
@@ -2091,7 +2129,7 @@ pub unsafe fn stage_input_in_shared(input: &[f32], cols: usize) -> *const F32x4 
 }
 ```
 
-Code (`src/gpu/kernels.rs`, `gemv` module with every rung, draft)
+Code (`src/gpu/kernels/mod.rs`, `gemv` module with every rung, draft)
 
 All rungs share one signature: `(arena, weight_offset, cols, input, bias, output)`. Rows = `output.len()`. `bias.get(row)` is `None` for rows past a short bias buffer, so the 1-element `no_bias` means "no bias".
 
@@ -2100,7 +2138,7 @@ All rungs share one signature: `(arena, weight_offset, cols, input, bias, output
         use cuda_device::convert::bf16_to_f32;
         use cuda_device::vector::{self, F32x4, U16x8};
         use cuda_device::{DisjointSlice, kernel, thread, warp};
-        use crate::gpu::device::{WARP_SIZE, dot_bf16x8, stage_input_in_shared, warp_sum};
+        use crate::gpu::kernels::device::{WARP_SIZE, dot_bf16x8, stage_input_in_shared, warp_sum};
 
         /// Rung 1. One thread per row. Neighbouring lanes read 1792 B apart: uncoalesced.
         #[kernel]
@@ -2591,7 +2629,7 @@ Code (`src/bin/chat.rs` change, draft: `--hybrid` backend)
 ```
 
 - The `Backend` enum arrives in 10.8. Doing the hybrid now means writing that enum one step early; 10.8 then only adds the `Gpu` arm.
-- `pub mod hybrid;` in `gpu/mod.rs`. Holds the f32 CPU model (~2 GB RAM) and the GPU arena (~1 GB VRAM) at once.
+- `pub mod hybrid;` in `gpu/mod.rs`. Holds the f32 CPU model (~~2 GB RAM) and the GPU arena (~~1 GB VRAM) at once.
 - Record the run: `--hybrid --scoreboard 10.6-hybrid`. Compare it with the `cpu` row. Then run Nsight Systems on it: the timeline is mostly gaps between short kernels, which is exactly what 10.8 to 10.10 attack.
 - 10.10 interleaves the gate and up rows; this file assumes the stacked layout. Delete it then, or read `gate_up[2 i]` and `gate_up[2 i + 1]`.
 
@@ -2617,9 +2655,9 @@ Break it
 Check yourself
 
 - Rung 2 is already coalesced. Why is rung 3 faster?
-  <details><summary>Answer</summary>Rung 2 moves 64 B per warp load instruction, rung 3 moves 512 B. Same bytes, 8x fewer load instructions, and more bytes in flight per instruction.</details>
+AnswerRung 2 moves 64 B per warp load instruction, rung 3 moves 512 B. Same bytes, 8x fewer load instructions, and more bytes in flight per instruction.
 - The CPU keeps q, k, v as three matrices. Why fuse them into `qkv` on the GPU?
-  <details><summary>Answer</summary>k and v alone are 128 rows = 16 blocks of 8 warps: 16 of 46 SMs. Fused, 1152 rows fill the GPU in one launch instead of three.</details>
+Answerk and v alone are 128 rows = 16 blocks of 8 warps: 16 of 46 SMs. Fused, 1152 rows fill the GPU in one launch instead of three.
 
 Done when
 
@@ -2637,7 +2675,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`attention::attention_naive`, `attention_partial`, `attention_combine`), `src/gpu/model.rs` (split scratch for partial results), `tests/common/mod.rs` (CPU attention reference), `tests/gpu_ops.rs`, `src/bin/gpu_bench.rs` (time vs context).
+- Update: `src/gpu/kernels/mod.rs` (`attention::attention_naive`, `attention_partial`, `attention_combine`), `src/gpu/model.rs` (split scratch for partial results), `tests/common/mod.rs` (CPU attention reference), `tests/gpu_ops.rs`, `src/bin/gpu_bench.rs` (time vs context).
 
 How
 
@@ -2731,13 +2769,13 @@ pub fn attention_reference(q: &[f32], k_cache: &[u16], v_cache: &[u16], pos: usi
 }
 ```
 
-Code (`src/gpu/kernels.rs`, `attention` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `attention` module, draft)
 
 ```rust
     pub mod attention {
         use cuda_device::convert::bf16_to_f32;
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
-        use crate::gpu::device::{MAX_WARPS, WARP_SIZE, block_max, block_sum, warp_sum};
+        use crate::gpu::kernels::device::{MAX_WARPS, WARP_SIZE, block_max, block_sum, warp_sum};
 
         /// Register arrays need compile-time sizes. The host asserts these against Config.
         pub const HEAD_DIM: usize = 64;
@@ -3160,9 +3198,9 @@ Break it
 Check yourself
 
 - Rung 3 (one block per KV head) reads 7x less K/V than rung 1 but is slower at long context. Why?
-  <details><summary>Answer</summary>2 blocks = 2 SMs. One SM cannot pull anywhere near 448 GB/s. Less traffic, much worse fill. Split-KV (rung 4) keeps the low traffic and restores fill.</details>
+Answer2 blocks = 2 SMs. One SM cannot pull anywhere near 448 GB/s. Less traffic, much worse fill. Split-KV (rung 4) keeps the low traffic and restores fill.
 - Why can `attention_combine` ignore partial slots of chunks past `pos`?
-  <details><summary>Answer</summary>It derives the chunk count from `pos`, so it never reads them. Those blocks exit early and their slots hold stale data that no one looks at.</details>
+AnswerIt derives the chunk count from `pos`, so it never reads them. Those blocks exit early and their slots hold stale data that no one looks at.
 
 Done when
 
@@ -3497,9 +3535,9 @@ Break it
 Check yourself
 
 - The layer check passes for tokens 0 to 2 and fails at token 3, layer 0. Where do you look first?
-  <details><summary>Answer</summary>Things that depend on position: the KV write row, the RoPE position, and the range attention reads (`0..=pos`). Per-token math is already proven by tokens 0 to 2.</details>
+AnswerThings that depend on position: the KV write row, the RoPE position, and the range attention reads (`0..=pos`). Per-token math is already proven by tokens 0 to 2.
 - Greedy text matches for 15 tokens, then one token differs. Bug?
-  <details><summary>Answer</summary>Probably not. BF16 KV and a different sum order shift logits by ~1e-3. Check the gap between the top 2 logits at that step: a near tie flips on noise.</details>
+AnswerProbably not. BF16 KV and a different sum order shift logits by ~1e-3. Check the gap between the top 2 logits at that step: a near tie flips on noise.
 
 Done when
 
@@ -3519,7 +3557,7 @@ Why
 Files
 
 - New: `src/gpu/graph.rs` (`TokenGraph`: capture, instantiate, replay, drop).
-- Update: `src/gpu/mod.rs` (`pub mod graph;`), `src/gpu/kernels.rs` (`sample::top_k`, `sample_top_p`, `advance_position`), `src/gpu/model.rs` (`token_id` and `pos` in device memory; `forward` reads them), `src/bin/chat.rs` (replay graph per token), `tests/gpu_model.rs`.
+- Update: `src/gpu/mod.rs` (`pub mod graph;`), `src/gpu/kernels/mod.rs` (`sample::top_k`, `sample_top_p`, `advance_position`), `src/gpu/model.rs` (`token_id` and `pos` in device memory; `forward` reads them), `src/bin/chat.rs` (replay graph per token), `tests/gpu_model.rs`.
 
 What to do
 
@@ -3547,7 +3585,7 @@ Design of the device-side token loop:
 - Graph per token: sample writes slot 0, then every forward kernel reads slots 0 and 1, then `advance_position` bumps slot 1.
 - Prompt tokens: the host writes `[token, position]` with one copy, then runs the same kernels outside the graph.
 
-Code (`src/gpu/kernels.rs`, kernel signature changes, draft: position from device memory)
+Code (`src/gpu/kernels/mod.rs`, kernel signature changes, draft: position from device memory)
 
 Only the first lines change. `pos: u32` / `token_id: u32` become a read of `token_and_position`:
 
@@ -3572,12 +3610,12 @@ Only the first lines change. `pos: u32` / `token_id: u32` become a read of `toke
 - `TOKEN_SLOT = 0`, `POSITION_SLOT = 1`, defined once in `sample` and imported by `elementwise` and `attention`.
 - Grids never depend on `pos`: `attention_partial` already launches `max_chunks` blocks and idle ones exit (10.7).
 
-Code (`src/gpu/kernels.rs`, `sample` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `sample` module, draft)
 
 ```rust
     pub mod sample {
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
-        use crate::gpu::device::{MAX_WARPS, WARP_SIZE, block_argmax, warp_max, warp_sum};
+        use crate::gpu::kernels::device::{MAX_WARPS, WARP_SIZE, block_argmax, warp_max, warp_sum};
 
         pub const TOP_K: usize = 16;
         pub const TOKEN_SLOT: usize = 0;
@@ -3944,9 +3982,9 @@ Break it
 Check yourself
 
 - Why does sampling hash `(seed, position)` instead of keeping an RNG state on the device?
-  <details><summary>Answer</summary>A replayed graph runs identical kernels with identical arguments. A counter-based hash needs no state to advance, and the position already changes every token.</details>
+AnswerA replayed graph runs identical kernels with identical arguments. A counter-based hash needs no state to advance, and the position already changes every token.
 - Why does the chat loop step the position back after an end token?
-  <details><summary>Answer</summary>The graph already ran the forward pass for the end token at that position. The host then feeds `"<|im_end|>\n"` itself, which should overwrite that cache row, not follow it.</details>
+AnswerThe graph already ran the forward pass for the end token at that position. The host then feeds `"<|im_end|>\n"` itself, which should overwrite that cache row, not follow it.
 
 Done when
 
@@ -3965,7 +4003,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`fused::*`), `src/gpu/device.rs` (prologue and epilogue helpers), `src/gpu/weights.rs` (interleave gate/up rows), `src/gpu/model.rs` (`forward` uses fused kernels; old body kept as `forward_unfused` for tests), `tests/gpu_model.rs`.
+- Update: `src/gpu/kernels/mod.rs` (`fused::*`), `src/gpu/kernels/device.rs` (prologue and epilogue helpers), `src/gpu/weights.rs` (interleave gate/up rows), `src/gpu/model.rs` (`forward` uses fused kernels; old body kept as `forward_unfused` for tests), `tests/gpu_model.rs`.
 
 How
 
@@ -4007,7 +4045,7 @@ Rust to GPU
 - Many kernel arguments: check struct-by-value kernel params (examples `repr_align_block_args`, `packed_aggregate_abi`). Else keep explicit argument lists.
 - Prologue and epilogue helpers are inlined into each fused kernel.
 
-Code (`src/gpu/device.rs` additions, draft)
+Code (`src/gpu/kernels/device.rs` additions, draft)
 
 ```rust
 /// RMSNorm prologue. Every block recomputes rms(residual) (3.5 KB, from L2) and stores
@@ -4109,7 +4147,7 @@ impl ArenaBuilder {
                 intermediate_size, hidden_size);
 ```
 
-Code (`src/gpu/kernels.rs`, `silu_mul` change for the unfused path, draft)
+Code (`src/gpu/kernels/mod.rs`, `silu_mul` change for the unfused path, draft)
 
 ```rust
         /// activated[i] = silu(gate_up[2i]) * gate_up[2i + 1]. gate_up rows are interleaved now (10.10).
@@ -4126,14 +4164,14 @@ Code (`src/gpu/kernels.rs`, `silu_mul` change for the unfused path, draft)
 
 - Separate output buffer: in place, thread i would write slot i while thread i / 2 reads it. `GpuState` gains `activated: DeviceBuffer<f32>` (`[intermediate]`); `down` reads it.
 
-Code (`src/gpu/kernels.rs`, `fused` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `fused` module, draft)
 
 ```rust
     pub mod fused {
         use cuda_device::convert::f32_to_bf16_rne;
         use cuda_device::vector::{self, U16x8};
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
-        use crate::gpu::device::{MAX_WARPS, WARP_SIZE, lane_dot_from_shared, norm_into_shared, rope_pair, silu, stage_input_in_shared, warp_sum};
+        use crate::gpu::kernels::device::{MAX_WARPS, WARP_SIZE, lane_dot_from_shared, norm_into_shared, rope_pair, silu, stage_input_in_shared, warp_sum};
         use super::attention::HEAD_DIM;
         use super::sample::POSITION_SLOT;
 
@@ -4362,9 +4400,9 @@ Break it
 Check yourself
 
 - Every fused GEMV block recomputes RMSNorm. Why doesn't that cost DRAM bandwidth?
-  <details><summary>Answer</summary>The residual (3.5 KB) and the norm weight (3.5 KB) stay in the 4 MB L2 after the first block reads them. The repeats are L2 hits.</details>
+AnswerThe residual (3.5 KB) and the norm weight (3.5 KB) stay in the 4 MB L2 after the first block reads them. The repeats are L2 hits.
 - Why is `norm_logits` grid-stride while the other fused kernels are one warp per row?
-  <details><summary>Answer</summary>One warp per row would be 18992 blocks, each repeating the norm prologue: about 133 MB of L2 reads. A fixed grid of a few blocks per SM pays the prologue a few hundred times instead.</details>
+AnswerOne warp per row would be 18992 blocks, each repeating the norm prologue: about 133 MB of L2 reads. A fixed grid of a few blocks per SM pays the prologue a few hundred times instead.
 
 Done when
 
@@ -4382,7 +4420,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`gemm::gemm_naive`, `gemm_tiled`, `gemm_mma`; `attention::attention_prefill`; `prefill` row helpers), `src/gpu/model.rs` (`GpuModel::prefill_layers`, `prefill`, `PrefillScratch` with `[max_prompt, ...]` buffers), `src/bin/chat.rs` (prompt via `prefill`), `src/bin/gpu_bench.rs` (GEMM table at M = 512), `tests/gpu_ops.rs`, `tests/gpu_model.rs`.
+- Update: `src/gpu/kernels/mod.rs` (`gemm::gemm_naive`, `gemm_tiled`, `gemm_mma`; `attention::attention_prefill`; `prefill` row helpers), `src/gpu/model.rs` (`GpuModel::prefill_layers`, `prefill`, `PrefillScratch` with `[max_prompt, ...]` buffers), `src/bin/chat.rs` (prompt via `prefill`), `src/bin/gpu_bench.rs` (GEMM table at M = 512), `tests/gpu_ops.rs`, `tests/gpu_model.rs`.
 
 How
 
@@ -4486,7 +4524,7 @@ So, for a tile stored row-major in shared memory:
 - Prefill GEMM inputs are BF16 (tensor cores take BF16 A and B). The kernel that feeds a GEMM writes a BF16 copy of its output: RMSNorm, `silu_mul`, attention. Residual stays f32.
 - `Y[M, N] = X[M, K] · W[N, K]ᵀ` maps directly: X is A, a weight row is a column of B. No transpose anywhere.
 
-Code (`src/gpu/kernels.rs`, `gemm` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `gemm` module, draft)
 
 ```rust
     pub mod gemm {
@@ -4494,7 +4532,7 @@ Code (`src/gpu/kernels.rs`, `gemm` module, draft)
         use cuda_device::convert::bf16_to_f32;
         use cuda_device::wmma::{ldmatrix_x4, mma_m16n8k16_f32_bf16};
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
-        use crate::gpu::device::WARP_SIZE;
+        use crate::gpu::kernels::device::WARP_SIZE;
 
         /// Epilogue shared by every rung: optional bias, then store or accumulate (residual add).
         ///
@@ -4752,7 +4790,7 @@ Code (`src/gpu/kernels.rs`, `gemm` module, draft)
 - Bias and accumulate cover the GEMM epilogues prefill needs. RoPE, KV write and `silu_mul` stay separate cheap kernels over M rows (below); fusing them in is a later rung.
 - Add `pub gemm: ops::gemm::LoadedModule` to `Kernels`.
 
-Code (`src/gpu/kernels.rs`, add to `attention`, draft: FlashAttention-2 prefill)
+Code (`src/gpu/kernels/mod.rs`, add to `attention`, draft: FlashAttention-2 prefill)
 
 ```rust
         use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group, cp_async_wait_group};
@@ -4945,13 +4983,13 @@ Code (`src/gpu/kernels.rs`, add to `attention`, draft: FlashAttention-2 prefill)
 - Every block reloads K/V for its own q head. GQA sharing (one K/V tile for the 7 q heads of a KV head: block = 16 rows x 7 heads) cuts K/V traffic 7x; it is the next rung once this one matches.
 - Single-buffered K/V tiles. Double-buffer them like `gemm_mma` once correct.
 
-Code (`src/gpu/kernels.rs`, `prefill` module, draft: row-wise helpers around the GEMMs)
+Code (`src/gpu/kernels/mod.rs`, `prefill` module, draft: row-wise helpers around the GEMMs)
 
 ```rust
     pub mod prefill {
         use cuda_device::convert::{bf16_to_f32, f32_to_bf16_rne};
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
-        use crate::gpu::device::{MAX_WARPS, block_sum, rope_pair};
+        use crate::gpu::kernels::device::{MAX_WARPS, block_sum, rope_pair};
         use super::attention::HEAD_DIM;
 
         /// residual[row] = embedding row token_ids[row * token_stride]. One thread per element.
@@ -5405,9 +5443,9 @@ Break it
 Check yourself
 
 - In FlashAttention-2, why does P never pass through shared memory?
-  <details><summary>Answer</summary>The C-fragment layout of `S = Q Kᵀ` for two adjacent key groups is exactly the A-fragment layout for `P V`. P goes from one mma's output registers to the next mma's input registers, rounded to BF16 in place.</details>
+AnswerThe C-fragment layout of `S = Q Kᵀ` for two adjacent key groups is exactly the A-fragment layout for `P V`. P goes from one mma's output registers to the next mma's input registers, rounded to BF16 in place.
 - Prefill runs 24 layers for all prompt rows but computes logits for one row. Why?
-  <details><summary>Answer</summary>Sampling only needs the last position. Each logits row reads the 272 MB head, the largest matrix in the model.</details>
+AnswerSampling only needs the last position. Each logits row reads the 272 MB head, the largest matrix in the model.
 
 Done when
 
@@ -5426,7 +5464,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`batch` module: skinny GEMMs, batched RoPE/KV, attention, sampling, `advance_batch`), `src/gpu/model.rs` (`GpuBatchState`, `prefill_batch_row`, `enqueue_batch_step`), `src/gpu/graph.rs` (`CapturedGraph`, `BatchGraph`), `src/bin/gpu_bench.rs` (M = 32 table), `tests/gpu_model.rs`.
+- Update: `src/gpu/kernels/mod.rs` (`batch` module: skinny GEMMs, batched RoPE/KV, attention, sampling, `advance_batch`), `src/gpu/model.rs` (`GpuBatchState`, `prefill_batch_row`, `enqueue_batch_step`), `src/gpu/graph.rs` (`CapturedGraph`, `BatchGraph`), `src/bin/gpu_bench.rs` (M = 32 table), `tests/gpu_model.rs`.
 - GUIDE Step 12 `src/bin/eval.rs` calls `prefill_batch_row` and replays a `BatchGraph` of `enqueue_batch_step`.
 
 How
@@ -5474,7 +5512,7 @@ Design of the batch step:
 - Step = sample all rows, forward all rows, `advance_batch` (record token, set done, bump position unless done). Captured once, replayed per step. Host reads the done mask every few steps, the history once at the end.
 - Rows enter through `prefill_layers` (10.11) with `cache_base` pointing at their cache region.
 
-Code (`src/gpu/kernels.rs`, `batch` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `batch` module, draft)
 
 ```rust
     pub mod batch {
@@ -5483,7 +5521,7 @@ Code (`src/gpu/kernels.rs`, `batch` module, draft)
         use cuda_device::vector::{self, F32x4, U16x8};
         use cuda_device::wmma::{ldmatrix_x4, mma_m16n8k16_f32_bf16};
         use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
-        use crate::gpu::device::{MAX_WARPS, WARP_SIZE, block_argmax, rope_pair, warp_sum};
+        use crate::gpu::kernels::device::{MAX_WARPS, WARP_SIZE, block_argmax, rope_pair, warp_sum};
         use super::attention::{GROUP_SIZE, HEAD_DIM};
         use super::sample::{POSITION_SLOT, TOKEN_SLOT};
 
@@ -6158,9 +6196,9 @@ Break it
 Check yourself
 
 - Why does a 32-row step take about as long as a 1-row step?
-  <details><summary>Answer</summary>The step reads the same ~1 GB of weights either way. 32x the FLOPs is still below the ridge point, so bandwidth sets the time.</details>
+AnswerThe step reads the same ~1 GB of weights either way. 32x the FLOPs is still below the ridge point, so bandwidth sets the time.
 - Option B (tensor cores) needs BF16 inputs; option A does not. Why does that decide which one `enqueue_batch_step` uses?
-  <details><summary>Answer</summary>Option A keeps the f32 activations of single-stream decode, so batched rows stay close to `forward`. Option B would need BF16 copies of every GEMM input, with prefill-like drift.</details>
+AnswerOption A keeps the f32 activations of single-stream decode, so batched rows stay close to `forward`. Option B would need BF16 copies of every GEMM input, with prefill-like drift.
 
 Done when
 
@@ -6292,25 +6330,43 @@ compute-sanitizer --tool synccheck cargo oxide test --release --features gpu --t
 - `ncu` replays each kernel many times for its counters: one token takes minutes. Narrow with `--kernel-name` and `--launch-count`.
 - If `compute-sanitizer` does not follow `cargo oxide test` into the test binary, run it on the binary under `target/release/deps/` directly.
 
-Results (fill in)
+Results (RTX 3070, 2026-11-03; nsys `--cuda-graph-trace=node` over `gpu_bench`, per-graph table from
+`profiles/kernel_table.py`; copy = 342 GB/s; % cuBLASLt = cuBLASLt time / ours at the same M, from `gemm_baseline`)
 
-| kernel | shape | µs | GB/s | % copy | % cuBLASLt |
-|---|---|---|---|---|---|
-| `linear` | gate_up | | | | |
-| `linear` | logits | | | | |
-| `norm_qkv_rope_kv` | qkv | | | | |
-| `norm_gate_up_silu` | gate_up | | | | |
-| `linear_residual` | down | | | | |
-| `split-KV attention` | ctx 2048 | | | | |
-| `gemm_mma` | gate_up M = 512 | | (TFLOPS) | | |
-| `gemm_skinny_simt` | gate_up M = 32 | | | | |
 
-| run | number |
-|---|---|
-| decode tok/s, batch 1 | |
-| decode tok/s, batch 32 | |
-| prefill tok/s, 512 rows | |
-| launches per token | |
+| kernel                      | shape                   | µs     | GB/s        | % copy | % cuBLASLt |
+| --------------------------- | ----------------------- | ------ | ----------- | ------ | ---------- |
+| `norm_logits`               | logits, M = 1           | 718.6  | 379         | 111    | 106        |
+| `norm_qkv_rope_kv`          | qkv, M = 1              | 9.8    | 211         | 62     | 93         |
+| `norm_gate_up_silu`         | gate_up, M = 1          | 56.6   | 308         | 90     | 81         |
+| `linear_residual`           | o + down per layer      | 35.9   | 287         | 84     | 82         |
+| `attention_partial`+combine | ctx 128..640, batch 1   | 18.3   |             |        |            |
+| `attention_partial`         | ctx 128..640, batch 32  | 52     | 119 (KV)    | 35     |            |
+| `gemm_mma`                  | gate_up M = 512         | 253    | 35.3 TFLOPS |        | 109        |
+| cuBLASLt (batch path)       | gate_up M = 32          | 60.3   | 289         | 84     | 100        |
+| cuBLASLt (batch path)       | all GEMMs, 1 step       | 3642   | 271         | 79     | 100        |
+
+Replaced on the way: `linear` (fused into the three `norm_*` kernels in 10.10) and `gemm_skinny_simt`
+(cuBLASLt at M = 32 instead, per the research-first rule).
+
+
+| run                                       | number                              |
+| ----------------------------------------- | ----------------------------------- |
+| decode tok/s, batch 1                     | 260 (57% of the 453 ceiling)        |
+| decode tok/s, batch 32                    | 5880 (5.44 ms/step)                 |
+| eval: 32 x (128 prompt + 512 new)         | 3.19 s, 5141 new tok/s              |
+| prefill tok/s, 512 rows                   | 24.7k                               |
+| launches per token                        | 148 batch 1, 269 per batch-32 step  |
+
+Top 3 by time:
+- Batch 1 (3.67 ms GPU per token): `norm_gate_up_silu` 37% at 90% of copy, `linear_residual` 23% at 84%,
+  `norm_logits` 20% at 111%. All near speed of light: only fewer bytes would help.
+- Batch 32 (5.44 ms per step, no host gaps): cuBLASLt GEMMs 67% at 79% of copy, `attention_partial` 23% at 35%
+  of copy (the one kernel with headroom: 7 q heads per block, most blocks of the fixed grid exit at once),
+  `rmsnorm_rows_bf16` 3%.
+
+Sanitizers: `memcheck` 0 errors over `tests/gpu_model.rs` (prefill, batch).
+
 
 Watch out
 
@@ -6325,7 +6381,7 @@ Break it
 Check yourself
 
 - A kernel runs at 95% of DRAM peak and is still in your top 3 by time. What now?
-  <details><summary>Answer</summary>It is at its speed of light; tuning its code cannot help. Only moving fewer bytes does: fuse it with a neighbour, skip work, or batch more rows per weight read.</details>
+AnswerIt is at its speed of light; tuning its code cannot help. Only moving fewer bytes does: fuse it with a neighbour, skip work, or batch more rows per weight read.
 
 Done when
 
@@ -6343,7 +6399,7 @@ Why
 
 Files
 
-- Update: `src/gpu/kernels.rs` (`megakernel` module), `src/gpu/model.rs` (`forward_persistent`, instruction list built once), `tests/gpu_model.rs`.
+- Update: `src/gpu/kernels/mod.rs` (`megakernel` module), `src/gpu/model.rs` (`forward_persistent`, instruction list built once), `tests/gpu_model.rs`.
 
 What to do
 
@@ -6381,7 +6437,7 @@ Design (one token = one launch):
 - The win: while waiting, the block issues L2 prefetches for its own instruction's weights. Weights do not depend on activations, so the next stage's DRAM traffic starts during the previous stage's tail. Idle blocks during attention (14 instructions, 46 blocks) prefetch o_proj.
 - No deadlock: a block only waits on earlier stages, and every block is resident (grid = SM count, one block per SM).
 
-Code (`src/gpu/device.rs` additions, draft: types shared by host and device)
+Code (`src/gpu/kernels/device.rs` additions, draft: types shared by host and device)
 
 ```rust
 pub const OP_EMBED: u32 = 0;
@@ -6449,7 +6505,7 @@ pub struct MegaArgs {
 
 - Raw pointers instead of slices: one kernel touches ~20 buffers, and a struct of addresses is the one thing every op can take. All dereferences are `unsafe` with the contract "the plan was built for this model and state" (checked on the host).
 
-Code (`src/gpu/kernels.rs`, `megakernel` module, draft)
+Code (`src/gpu/kernels/mod.rs`, `megakernel` module, draft)
 
 ```rust
     pub mod megakernel {
@@ -6458,7 +6514,7 @@ Code (`src/gpu/kernels.rs`, `megakernel` module, draft)
         use cuda_device::convert::{bf16_to_f32, f32_to_bf16_rne};
         use cuda_device::vector::U16x8;
         use cuda_device::{DisjointSlice, DynamicSharedArray, SharedArray, kernel, ptx_asm, thread, warp};
-        use crate::gpu::device::*;
+        use crate::gpu::kernels::device::*;
         use super::attention::{GROUP_SIZE, HEAD_DIM};
         use super::sample::POSITION_SLOT;
 
@@ -6736,7 +6792,7 @@ Code (`src/gpu/kernels.rs`, `megakernel` module, draft)
 Code (`src/gpu/model.rs` additions, draft: the plan, built once)
 
 ```rust
-use crate::gpu::device::{Instruction, LayerTable, MegaArgs, OP_ATTENTION, OP_DOWN_RESIDUAL, OP_EMBED, OP_NORM_GATE_UP_SILU,
+use crate::gpu::kernels::device::{Instruction, LayerTable, MegaArgs, OP_ATTENTION, OP_DOWN_RESIDUAL, OP_EMBED, OP_NORM_GATE_UP_SILU,
                          OP_NORM_LOGITS, OP_NORM_QKV_ROPE_KV, OP_O_PROJ_RESIDUAL};
 use cuda_core::DeviceCopy;
 
@@ -6935,9 +6991,9 @@ Break it
 Check yourself
 
 - Why is one counter per stage enough, when a stage really depends on several earlier stages?
-  <details><summary>Answer</summary>Every instruction of stage s - 1 waited for stage s - 2 before running, which waited for s - 3, and so on. Stage s - 1 complete implies every earlier stage complete.</details>
+AnswerEvery instruction of stage s - 1 waited for stage s - 2 before running, which waited for s - 3, and so on. Stage s - 1 complete implies every earlier stage complete.
 - Why cap the prefetch at 64 KB per block?
-  <details><summary>Answer</summary>46 blocks x 64 KB ≈ 3 MB, under the 4 MB L2. More, and prefetched lines evict each other before the compute reads them.</details>
+Answer46 blocks x 64 KB ≈ 3 MB, under the 4 MB L2. More, and prefetched lines evict each other before the compute reads them.
 
 Done when
 

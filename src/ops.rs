@@ -79,7 +79,7 @@ pub fn softmax(v: &mut [f32]) {
 /// rotates the values but keeps the head's length (L2 norm):
 ///
 /// ```
-/// # use loader::ops::rope;
+/// # use reason_lm::ops::rope;
 /// let original = [1.0_f32, 2.0, 3.0, 4.0];
 ///
 /// let mut at_start = original;

@@ -10,7 +10,7 @@ import torch
 LOADER_DIR = Path(__file__).resolve().parent.parent
 MODEL_DIR = LOADER_DIR.parent / "models" / "qwen2.5-0.5b-instruct"
 
-BACKENDS = ["cpu"]  # add "gpu" once dump.rs supports it
+BACKENDS = ["cpu", "gpu"]
 PROMPTS = {
     "short": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
     "long": (
@@ -27,11 +27,19 @@ GAUGE_OFFSET = 100  # RoPE index shift for the gauge check
 # float32 compute on bf16 weights: expect ~1e-3 drift, not 1e-7
 LOGITS_TOL = {"atol": 1e-3, "rtol": 1e-3}
 LAYER_TOL = {"atol": 1e-3, "rtol": 1e-3}
+# gpu keeps the KV cache in BF16: ~1e-2 drift, so looser tolerance and greedy is only
+# compared up to the first end token (after it, near-tie logits flip on that noise)
+GPU_TOL = {"atol": 0.3, "rtol": 2e-2}
+END_TOKEN_IDS = {151643, 151645}
+
+
+def tolerance_for(backend, cpu_tolerance):
+    return GPU_TOL if backend == "gpu" else cpu_tolerance
 
 
 @pytest.fixture(scope="session")
 def dump_binary():
-    subprocess.run(["cargo", "build", "--release", "--bin", "dump"], cwd=LOADER_DIR, check=True)
+    subprocess.run(["cargo", "oxide", "build", "--arch", "sm_86", "--", "--release", "--features", "gpu", "--bin", "dump"], cwd=LOADER_DIR, check=True)
     return LOADER_DIR / "target" / "release" / "dump"
 
 

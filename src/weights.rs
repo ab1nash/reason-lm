@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use half::bf16;
 use safetensors::{Dtype, SafeTensors};
+use safetensors::tensor::TensorView;
 use std::path::Path;
 
 pub struct Matrix {
@@ -32,10 +33,7 @@ pub struct Model {
     pub final_norm: Vec<f32>
 }
 
-// turn BF16 into Vec<f32>
-// if we ever support other dtypes in the future add
-// parse logic for them here.
-fn read_bf16_vec(checkpoint: &SafeTensors, tensor_name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
+fn checked_bf16_tensor<'data>(checkpoint: &'data SafeTensors, tensor_name: &str, expected_shape: &[usize]) -> Result<TensorView<'data>> {
     let stored_tensor = checkpoint.tensor(tensor_name)?;
     if stored_tensor.dtype() != Dtype::BF16 {
         return Err(Error::Dtype(format!("{tensor_name}:{:?}", stored_tensor.dtype())));
@@ -43,9 +41,21 @@ fn read_bf16_vec(checkpoint: &SafeTensors, tensor_name: &str, expected_shape: &[
     if stored_tensor.shape() != expected_shape {
         return Err(Error::Shape(format!("{tensor_name}: got {:?}, want {expected_shape:?}", stored_tensor.shape())));
     }
+    Ok(stored_tensor)
+}
 
-    Ok(stored_tensor.data().chunks_exact(2).map(|bf16_bytes|
+// turn BF16 into Vec<f32>
+// if we ever support other dtypes in the future add
+// parse logic for them here.
+pub fn read_bf16_vec(checkpoint: &SafeTensors, tensor_name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
+    Ok(checked_bf16_tensor(checkpoint, tensor_name, expected_shape)?.data().chunks_exact(2).map(|bf16_bytes|
     bf16::from_le_bytes([bf16_bytes[0], bf16_bytes[1]]).to_f32()).collect())
+}
+
+/// Same checks as `read_bf16_vec`, but keeps the raw BF16 bits for upload.
+pub fn read_bf16_bits(checkpoint: &SafeTensors, tensor_name: &str, expected_shape: &[usize]) -> Result<Vec<u16>> {
+    Ok(checked_bf16_tensor(checkpoint, tensor_name, expected_shape)?.data().chunks_exact(2).map(|bf16_bytes|
+    u16::from_le_bytes([bf16_bytes[0], bf16_bytes[1]])).collect())
 }
 
 // parse matrix (stored as a sequence of rows anyway)

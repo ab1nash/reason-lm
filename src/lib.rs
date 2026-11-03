@@ -7,3 +7,7 @@ pub mod model;
 pub mod ops;
 pub mod sampler;
 pub mod weights;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
+pub mod benchmark;
