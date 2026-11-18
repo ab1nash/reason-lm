@@ -1,6 +1,11 @@
-"""Config and shared fixtures. To extend: add a backend to BACKENDS, a prompt to PROMPTS."""
+"""Config and shared fixtures. To extend: add a backend to BACKENDS, a prompt to PROMPTS.
+
+SANITY_MODEL_DIR picks another model. For Qwen3-1.7B the GPU binary is built with `--features qwen3`.
+The reference records are computed first and the HF model freed, so Rust never shares the GPU with it.
+"""
 import functools
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -8,7 +13,8 @@ import pytest
 import torch
 
 LOADER_DIR = Path(__file__).resolve().parent.parent
-MODEL_DIR = LOADER_DIR.parent / "models" / "qwen2.5-0.5b-instruct"
+MODEL_DIR = Path(os.environ.get("SANITY_MODEL_DIR", LOADER_DIR.parent / "models" / "qwen2.5-0.5b-instruct"))
+GPU_FEATURE = "qwen3" if MODEL_DIR.name.startswith("qwen3") else "gpu"
 
 BACKENDS = ["cpu", "gpu"]
 PROMPTS = {
@@ -39,20 +45,24 @@ def tolerance_for(backend, cpu_tolerance):
 
 @pytest.fixture(scope="session")
 def dump_binary():
-    subprocess.run(["cargo", "oxide", "build", "--arch", "sm_86", "--", "--release", "--features", "gpu", "--bin", "dump"], cwd=LOADER_DIR, check=True)
+    subprocess.run(["cargo", "oxide", "build", "--arch", "sm_86", "--", "--release", "--features", GPU_FEATURE, "--bin", "dump"], cwd=LOADER_DIR, check=True)
     return LOADER_DIR / "target" / "release" / "dump"
 
 
 @pytest.fixture(scope="session")
-def reference_model():
-    from reference import load_reference
+def reference_records():
+    from reference import load_reference, reference_record
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    return load_reference(MODEL_DIR, device)
+    model, tokenizer = load_reference(MODEL_DIR, device)
+    records = {prompt_name: reference_record(model, tokenizer, prompt, GREEDY_STEPS) for prompt_name, prompt in PROMPTS.items()}
+    del model
+    torch.cuda.empty_cache()
+    return records
 
 
 @pytest.fixture(scope="session")
-def get_rust_record(dump_binary):
+def get_rust_record(dump_binary, reference_records):
     @functools.lru_cache(maxsize=None)
     def run(backend, prompt_name, position_offset=0):
         result = subprocess.run(
@@ -62,19 +72,6 @@ def get_rust_record(dump_binary):
             capture_output=True, text=True, check=True,
         )
         return json.loads(result.stdout)
-
-    return run
-
-
-@pytest.fixture(scope="session")
-def get_reference_record(reference_model):
-    from reference import reference_record
-
-    model, tokenizer = reference_model
-
-    @functools.lru_cache(maxsize=None)
-    def run(prompt_name):
-        return reference_record(model, tokenizer, PROMPTS[prompt_name], GREEDY_STEPS)
 
     return run
 
@@ -95,5 +92,5 @@ def rust_record(get_rust_record, backend, prompt_name):
 
 
 @pytest.fixture
-def reference_record(get_reference_record, prompt_name):
-    return get_reference_record(prompt_name)
+def reference_record(reference_records, prompt_name):
+    return reference_records[prompt_name]

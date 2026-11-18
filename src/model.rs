@@ -11,6 +11,8 @@ pub struct State {
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
+    // QK-norm writes each head here, then copies it back
+    normed_head: Vec<f32>,
     attn: Vec<f32>,
     scores: Vec<f32>,
     gate: Vec<f32>,
@@ -38,13 +40,14 @@ impl State {
             max_ctx,
             k_cache: vec![zeros(max_ctx * num_kv_heads * head_dim); cfg.num_hidden_layers],
             v_cache: vec![zeros(max_ctx * num_kv_heads * head_dim); cfg.num_hidden_layers],
-            attn: zeros(hidden_size),
+            attn: zeros(cfg.attention_width()),
             residual: zeros(hidden_size),
             scratch_residual: zeros(hidden_size),
             block_out: zeros(hidden_size),
-            q: zeros(hidden_size),
+            q: zeros(cfg.attention_width()),
             k: zeros(num_kv_heads * head_dim),
             v: zeros(num_kv_heads * head_dim),
+            normed_head: zeros(head_dim),
             gate: zeros(imd_size),
             up: zeros(imd_size),
             scores: zeros(max_ctx),
@@ -78,15 +81,23 @@ impl Model {
         for (idx, layer) in self.layers.iter().enumerate() {
             // norm and update q,k,v for this layer
             rmsnorm(&mut state.scratch_residual, &state.residual, &layer.attn_norm, cfg.rms_norm_eps);
-            linear(&mut state.q, &layer.q, Some(&layer.q_bias),  &state.scratch_residual);
-            linear(&mut state.k, &layer.k, Some(&layer.k_bias), &state.scratch_residual);
-            linear(&mut state.v, &layer.v, Some(&layer.v_bias), &state.scratch_residual);
+            linear(&mut state.q, &layer.q, layer.q_bias.as_deref(),  &state.scratch_residual);
+            linear(&mut state.k, &layer.k, layer.k_bias.as_deref(), &state.scratch_residual);
+            linear(&mut state.v, &layer.v, layer.v_bias.as_deref(), &state.scratch_residual);
 
-            // add position angles to heads
+            // QK-norm (Qwen3), then add position angles to heads
             for head in state.q.chunks_exact_mut(head_dim) {
+                if let Some(q_norm) = &layer.q_norm {
+                    rmsnorm(&mut state.normed_head, head, q_norm, cfg.rms_norm_eps);
+                    head.copy_from_slice(&state.normed_head);
+                }
                 rope(head, pos + state.position_offset, cfg.rope_theta);
             }
             for head in state.k.chunks_exact_mut(head_dim) {
+                if let Some(k_norm) = &layer.k_norm {
+                    rmsnorm(&mut state.normed_head, head, k_norm, cfg.rms_norm_eps);
+                    head.copy_from_slice(&state.normed_head);
+                }
                 rope(head, pos + state.position_offset, cfg.rope_theta);
             }
             ///// cache code

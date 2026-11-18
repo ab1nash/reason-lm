@@ -24,7 +24,10 @@ pub struct Config {
     /// than the hidden vector.
     /// Qwen2.5-0.5B: 2 KV heads, 14 query heads.
     pub num_key_value_heads: usize,
-    pub num_attention_heads: usize
+    pub num_attention_heads: usize,
+    /// Qwen3 states the head width (128); Qwen2 leaves it out, see `head_dim()`.
+    #[serde(rename = "head_dim")]
+    explicit_head_dim: Option<usize>
 }
 
 impl Config {
@@ -35,13 +38,13 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.model_type != "qwen2" {
-            return Err(Error::Shape(format!("model_type {} is not qwen2", self.model_type)));
+        if self.model_type != "qwen2" && self.model_type != "qwen3" {
+            return Err(Error::Shape(format!("model_type {} is not qwen2 or qwen3", self.model_type)));
         }
         if !self.tie_word_embeddings {
             return Err(Error::Shape("untied lm_head is not supported".into()));
         }
-        if self.hidden_size % self.num_attention_heads != 0
+        if (self.explicit_head_dim.is_none() && self.hidden_size % self.num_attention_heads != 0)
             || self.num_attention_heads % self.num_key_value_heads != 0 
             {
                 return Err(Error::Shape("attn or KV heads do not divide evenly".into()));
@@ -51,9 +54,11 @@ impl Config {
 
     /// Returns the number of values each attention head works on.
     ///
-    /// Attention splits a token's hidden vector into equal chunks, one per
-    /// query head, so this is `hidden_size / num_attention_heads`. K and V
-    /// heads use the same width.
+    /// Qwen2 splits a token's hidden vector into equal chunks, one per
+    /// query head, so this is `hidden_size / num_attention_heads`. Qwen3
+    /// states it in config.json instead (128 for Qwen3-1.7B, whose 16 heads
+    /// happen to fill the 2048 hidden values exactly). K and V heads use
+    /// the same width.
     ///
     /// Use it when:
     ///
@@ -77,7 +82,23 @@ impl Config {
     /// assert_eq!(config.head_dim(), 64);
     /// ```
     pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
+        self.explicit_head_dim.unwrap_or(self.hidden_size / self.num_attention_heads)
+    }
+
+    /// Width of the q vector and of the attention output, before `o_proj`:
+    /// one `head_dim` chunk per query head.
+    pub fn attention_width(&self) -> usize {
+        self.num_attention_heads * self.head_dim()
+    }
+
+    /// Qwen2 adds a bias to the q, k and v projections; Qwen3 drops them.
+    pub fn has_qkv_bias(&self) -> bool {
+        self.model_type == "qwen2"
+    }
+
+    /// Qwen3 RMS-normalizes every q and k head before RoPE (QK-norm).
+    pub fn has_qk_norm(&self) -> bool {
+        self.model_type == "qwen3"
     }
     
     /// Returns how many query heads share a single KV head.

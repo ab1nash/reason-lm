@@ -18,7 +18,8 @@ use crate::gpu::kernels::ops::attention::{ATTENTION_CHUNK, ATTENTION_WARPS, GROU
 use crate::gpu::kernels::ops::batch::BATCH;
 use crate::gpu::kernels::ops::gemm::{GEMM_THREADS, TILE_K, TILE_M, TILE_N};
 use crate::gpu::kernels::ops::sample::TOP_K;
-use crate::gpu::weights::{GpuMatrix, GpuModel};
+use crate::gpu::weights::{GpuLayer, GpuMatrix, GpuModel};
+use crate::engine::write_back::WriteBack;
 
 pub const GEMV_BLOCK_THREADS: u32 = 256;
 /// Grid of the grid-stride logits kernel: 8 blocks per SM on the 46-SM RTX 3070.
@@ -31,8 +32,8 @@ const LOGITS_BLOCKS: usize = 46 * 8;
 pub struct GpuState {
     pub max_ctx: usize,
     pub residual: DeviceBuffer<f32>,       // [hidden]
-    pub qkv: DeviceBuffer<f32>,            // [hidden + 2 * kv_width]; only the q part is written, k and v go to the cache
-    pub attn: DeviceBuffer<f32>,           // [hidden]
+    pub qkv: DeviceBuffer<f32>,            // [attention_width + 2 * kv_width]; Qwen2.5 writes only q here, k and v go to the cache
+    pub attn: DeviceBuffer<f32>,           // [attention_width]
     pub activated: DeviceBuffer<f32>,      // [intermediate], silu(gate) * up
     pub logits: DeviceBuffer<f32>,         // [vocab]
     pub k_cache: Vec<DeviceBuffer<u16>>,   // per layer [max_ctx, kv_heads, head_dim] BF16
@@ -80,8 +81,8 @@ impl GpuState {
         Ok(GpuState {
             max_ctx,
             residual: zeros_f32(hidden_size)?,
-            qkv: zeros_f32(hidden_size + 2 * kv_width)?,
-            attn: zeros_f32(hidden_size)?,
+            qkv: zeros_f32(cfg.attention_width() + 2 * kv_width)?,
+            attn: zeros_f32(cfg.attention_width())?,
             activated: zeros_f32(cfg.intermediate_size)?,
             logits: zeros_f32(cfg.vocab_size)?,
             k_cache: cache_layers()?,
@@ -140,6 +141,21 @@ fn launch_attention(kernels: &Kernels, stream: &CudaStream, state: &mut GpuState
     Ok(())
 }
 
+/// QK-norm on `token_rows` f32 qkv rows, if the layer has it (Qwen3). One warp per q or k head of each row.
+fn launch_qk_norm(kernels: &Kernels, stream: &CudaStream, model: &GpuModel, layer: &GpuLayer, token_rows: usize,
+                  qkv: &mut DeviceBuffer<f32>) -> Result<()> {
+    let (Some(q_norm), Some(k_norm)) = (&layer.q_norm, &layer.k_norm) else { return Ok(()) };
+    let cfg = &model.cfg;
+    let warps = token_rows * (cfg.num_attention_heads + cfg.num_key_value_heads);
+    debug_assert!(qkv.len() >= token_rows * layer.qkv.rows);
+    // SAFETY: one warp per (row, head), the kernel exits warps past the rows in `qkv`; gains hold head_dim values.
+    unsafe {
+        kernels.prefill.qk_norm_rows(stream, launch_per_element(warps * WARP_SIZE, 256), q_norm, k_norm, cfg.rms_norm_eps,
+            cfg.num_attention_heads as u32, cfg.num_key_value_heads as u32, qkv)?;
+    }
+    Ok(())
+}
+
 fn launch_linear_residual(kernels: &Kernels, stream: &CudaStream, model: &GpuModel, matrix: &GpuMatrix,
                           input: &DeviceBuffer<f32>, residual: &mut DeviceBuffer<f32>) -> Result<()> {
     debug_assert_eq!(residual.len(), matrix.rows);
@@ -163,6 +179,11 @@ pub struct PrefillScratch {
     pub gate_up: DeviceBuffer<f32>,          // [max_prompt, 2 * intermediate]
     pub activated_bits: DeviceBuffer<u16>,   // [max_prompt, intermediate]
     pub no_bias: DeviceBuffer<f32>,          // empty: GEMMs without bias
+    // opt-in probe: every residual row after each layer, [max_prompt, hidden] per layer, copied (with a sync) when
+    // Some. Holds the last chunk only. Never set while capturing a graph.
+    pub layer_outputs: Option<Vec<Vec<f32>>>,
+    // opt-in engine write back: the verdict added into the tail rows after each write layer, when Some
+    pub write_back: Option<WriteBack>,
 }
 
 impl PrefillScratch {
@@ -179,11 +200,13 @@ impl PrefillScratch {
             residual: DeviceBuffer::zeroed(stream, max_prompt * hidden_size)?,
             normed_bits: DeviceBuffer::zeroed(stream, max_prompt * hidden_size)?,
             qkv: DeviceBuffer::zeroed(stream, max_prompt * qkv_rows)?,
-            q_bits: DeviceBuffer::zeroed(stream, max_prompt * hidden_size)?,
-            attn_bits: DeviceBuffer::zeroed(stream, max_prompt * hidden_size)?,
+            q_bits: DeviceBuffer::zeroed(stream, max_prompt * cfg.attention_width())?,
+            attn_bits: DeviceBuffer::zeroed(stream, max_prompt * cfg.attention_width())?,
             gate_up: DeviceBuffer::zeroed(stream, max_prompt * 2 * intermediate_size)?,
             activated_bits: DeviceBuffer::zeroed(stream, max_prompt * intermediate_size)?,
             no_bias: DeviceBuffer::zeroed(stream, 0)?,
+            layer_outputs: None,
+            write_back: None,
         })
     }
 }
@@ -254,7 +277,7 @@ impl GpuBatchState {
             residual: DeviceBuffer::zeroed(stream, BATCH * hidden_size)?,
             normed_bits: DeviceBuffer::zeroed(stream, BATCH * hidden_size)?,
             qkv: DeviceBuffer::zeroed(stream, BATCH * qkv_rows)?,
-            attn_bits: DeviceBuffer::zeroed(stream, BATCH * hidden_size)?,
+            attn_bits: DeviceBuffer::zeroed(stream, BATCH * cfg.attention_width())?,
             gate_up: DeviceBuffer::zeroed(stream, BATCH * 2 * intermediate_size)?,
             activated_bits: DeviceBuffer::zeroed(stream, BATCH * intermediate_size)?,
             logits: DeviceBuffer::zeroed(stream, BATCH * cfg.vocab_size)?,
@@ -351,6 +374,7 @@ impl GpuModel {
         for (layer_index, layer) in self.layers.iter().enumerate() {
             unsafe { kernels.prefill.rmsnorm_rows_bf16(stream, rows_config, &scratch.residual, &layer.attn_norm, cfg.rms_norm_eps, &mut scratch.normed_bits)? };
             launch_gemm(kernels, stream, self, &layer.qkv, token_rows, &scratch.normed_bits, &layer.qkv_bias, false, &mut scratch.qkv)?;
+            launch_qk_norm(kernels, stream, self, layer, token_rows, &mut scratch.qkv)?;
             unsafe {
                 kernels.prefill.rope_kv_rows(stream, launch_per_element(token_rows * layer.qkv.rows / 2, 256), &scratch.qkv, rope_table,
                     start_pos as u32, position_offset as u32, token_rows as u32, num_q_heads as u32, num_kv_heads as u32, cache_base,
@@ -364,6 +388,14 @@ impl GpuModel {
             let activated_elements = token_rows * cfg.intermediate_size;
             unsafe { kernels.prefill.silu_mul_rows_bf16(stream, launch_per_element(activated_elements, 256), &scratch.gate_up, activated_elements as u32, &mut scratch.activated_bits)? };
             launch_gemm(kernels, stream, self, &layer.down, token_rows, &scratch.activated_bits, &scratch.no_bias, true, &mut scratch.residual)?;
+
+            if let Some(layer_outputs) = &mut scratch.layer_outputs {
+                scratch.residual.copy_to_host(stream, &mut layer_outputs[layer_index])?; // syncs: probe only
+            }
+            // after the probe copy: HF's hidden_states are recorded before the write hooks run
+            if let Some(write_back) = &scratch.write_back {
+                write_back.enqueue(kernels, stream, layer_index, start_pos, token_rows, &mut scratch.residual)?;
+            }
         }
         Ok(())
     }
@@ -428,11 +460,26 @@ impl GpuModel {
         unsafe { kernels.elementwise.embed_lookup(stream, launch_per_element(hidden_size, 256), &self.arena, self.token_embeddings.offset, &state.token_and_position, &mut state.residual)? };
         for (layer_index, layer) in self.layers.iter().enumerate() {
             let qkv_pairs = layer.qkv.rows / 2;
-            unsafe {
-                kernels.fused.norm_qkv_rope_kv(stream, launch_blocks(qkv_pairs.div_ceil(warps_per_block), GEMV_BLOCK_THREADS, input_shared),
-                    &self.arena, layer.qkv.offset, &state.residual, &layer.attn_norm, cfg.rms_norm_eps, &layer.qkv_bias, &state.rope_table,
-                    &state.token_and_position, state.position_offset as u32, num_q_heads, num_kv_heads,
-                    &mut state.qkv, &mut state.k_cache[layer_index], &mut state.v_cache[layer_index])?;
+            if layer.q_norm.is_some() {
+                // Qwen3: QK-norm needs whole heads before RoPE, so the projection, the norm and RoPE are three launches.
+                // rope_kv_batch on one row: row 0's cache region and [token, position] pair are this state's.
+                unsafe {
+                    kernels.fused.norm_linear(stream, launch_blocks(layer.qkv.rows.div_ceil(warps_per_block), GEMV_BLOCK_THREADS, input_shared),
+                        &self.arena, layer.qkv.offset, &state.residual, &layer.attn_norm, cfg.rms_norm_eps, &mut state.qkv)?;
+                }
+                launch_qk_norm(kernels, stream, self, layer, 1, &mut state.qkv)?;
+                unsafe {
+                    kernels.batch.rope_kv_batch(stream, launch_per_element(qkv_pairs, 256), &layer.qkv_bias, &state.rope_table,
+                        &state.token_and_position, state.position_offset as u32, num_q_heads, num_kv_heads, state.max_ctx as u32,
+                        &mut state.qkv, &mut state.k_cache[layer_index], &mut state.v_cache[layer_index])?;
+                }
+            } else {
+                unsafe {
+                    kernels.fused.norm_qkv_rope_kv(stream, launch_blocks(qkv_pairs.div_ceil(warps_per_block), GEMV_BLOCK_THREADS, input_shared),
+                        &self.arena, layer.qkv.offset, &state.residual, &layer.attn_norm, cfg.rms_norm_eps, &layer.qkv_bias, &state.rope_table,
+                        &state.token_and_position, state.position_offset as u32, num_q_heads, num_kv_heads,
+                        &mut state.qkv, &mut state.k_cache[layer_index], &mut state.v_cache[layer_index])?;
+                }
             }
             launch_attention(kernels, stream, state, layer_index, cfg.num_key_value_heads)?;
             launch_linear_residual(kernels, stream, self, &layer.o, &state.attn, &mut state.residual)?;
@@ -534,6 +581,7 @@ impl GpuModel {
         for (layer_index, layer) in self.layers.iter().enumerate() {
             unsafe { kernels.prefill.rmsnorm_rows_bf16(stream, rows_config, &batch.residual, &layer.attn_norm, cfg.rms_norm_eps, &mut batch.normed_bits)? };
             launch_batch_gemm(stream, &batch.cublas, &batch.gemms.qkv, self, &layer.qkv, &batch.normed_bits, 0.0, &mut batch.qkv)?;
+            launch_qk_norm(kernels, stream, self, layer, BATCH, &mut batch.qkv)?; // Qwen3 has no bias, so norm before bias is fine
             unsafe {
                 kernels.batch.rope_kv_batch(stream, launch_per_element(BATCH * layer.qkv.rows / 2, 256), &layer.qkv_bias, &batch.rope_table,
                     &batch.token_and_position, batch.position_offset as u32, num_q_heads as u32, num_kv_heads as u32, batch.max_ctx as u32,

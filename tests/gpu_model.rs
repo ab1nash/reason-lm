@@ -18,7 +18,8 @@ Mention how sunlight interacts with the atmosphere and which wavelengths are sca
 const GREEDY_STEPS: usize = 20;
 
 fn model_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models/qwen2.5-0.5b-instruct")
+    let model_name = if cfg!(feature = "qwen3") { "qwen3-1.7b" } else { "qwen2.5-0.5b-instruct" };
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../models").join(model_name)
 }
 
 fn argmax(logits: &[f32]) -> u32 {
@@ -131,6 +132,7 @@ fn batch_matches_single_stream() -> TestResult {
     for batch_row in 0..BATCH {
         batched.push(full_graph.generated_tokens(&stream, batch_row, prompts[batch_row].len())?);
     }
+    drop(full_graph); // Qwen3's batch KV cache is ~1.9 GB: two at once crowd an 8 GB card
 
     // isolation: each row alone (every other row done) in a second batch state, one captured graph reused
     let mut solo_batch = GpuBatchState::new(&model, MAX_CTX, &stream)?;

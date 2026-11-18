@@ -8,9 +8,19 @@ edition = "2024"
 [features]
 gpu = ["dep:cuda-device", "dep:cuda-host", "dep:cuda-core"]
 cublas-baseline = ["gpu"]
+# kernels built for Qwen3-1.7B's head shape (head_dim 128, group 2) instead of Qwen2.5-0.5B's
+qwen3 = ["gpu"]
 
 [[bin]]
 name = "gpu_bench"
+required-features = ["gpu"]
+
+[[bin]]
+name = "engine_run"
+required-features = ["gpu"]
+
+[[bin]]
+name = "side_run"
 required-features = ["gpu"]
 
 [[bin]]
@@ -29,3 +39,5 @@ thiserror = "2.0.21"
 rand = "0.10.3"
 half = "2.7.1"
 chrono = "0.4.45"
+memmap2 = "0.9.12"
+z3 = "0.23.0"

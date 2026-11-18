@@ -84,8 +84,15 @@ pub mod ops {
         use super::sample::POSITION_SLOT;
 
         /// Register arrays need compile-time sizes. The host asserts these against Config.
+        /// Qwen2.5-0.5B: 64 and 7. Qwen3-1.7B (feature `qwen3`): 128 and 2.
+        #[cfg(not(feature = "qwen3"))]
         pub const HEAD_DIM: usize = 64;
+        #[cfg(not(feature = "qwen3"))]
         pub const GROUP_SIZE: usize = 7;
+        #[cfg(feature = "qwen3")]
+        pub const HEAD_DIM: usize = 128;
+        #[cfg(feature = "qwen3")]
+        pub const GROUP_SIZE: usize = 2;
         /// Cache positions per `attention_partial` block.
         pub const ATTENTION_CHUNK: usize = 64;
         pub const ATTENTION_WARPS: usize = 4;
@@ -269,14 +276,16 @@ pub mod ops {
         pub const PREFILL_QUERY_ROWS: usize = 64;
         pub const PREFILL_THREADS: usize = 128;
         const PREFILL_KEY_TILE: usize = 64;
-        const KV_WORDS_PER_ROW: usize = HEAD_DIM / 2;          // 128 B rows
+        const KV_WORDS_PER_ROW: usize = HEAD_DIM / 2;          // 128 B rows (256 B for Qwen3)
         const KV_TILE_WORDS: usize = PREFILL_KEY_TILE * KV_WORDS_PER_ROW;
         const KV_CHUNKS_PER_ROW: usize = HEAD_DIM / 8;          // 16 B chunks
-        /// 8 C fragments x 4 slots: scores span 64 keys, output spans 64 dims.
+        /// Scores: 8 C fragments x 4 slots over 64 keys.
         const FRAGMENT_ELEMENTS: usize = (PREFILL_KEY_TILE / 8) * 4;
+        /// Output: HEAD_DIM / 8 C fragments x 4 slots. Equal to FRAGMENT_ELEMENTS only when HEAD_DIM = 64.
+        const OUTPUT_ELEMENTS: usize = (HEAD_DIM / 8) * 4;
 
-        /// u32 offset of 16 B chunk `chunk` (0..8) of row `row` in a [64, 64] BF16 tile.
-        /// 128 B rows put all 8 rows of an ldmatrix on the same banks; XOR with row % 8 spreads them.
+        /// u32 offset of 16 B chunk `chunk` (0..HEAD_DIM / 8) of row `row` in a [64, HEAD_DIM] BF16 tile.
+        /// Rows that are a multiple of 128 B put all 8 rows of an ldmatrix on the same banks; XOR with row % 8 spreads them.
         #[inline(always)]
         fn kv_tile_word(row: usize, chunk: usize) -> usize {
             row * KV_WORDS_PER_ROW + (chunk ^ (row % 8)) * 4
@@ -315,7 +324,7 @@ pub mod ops {
             let rows = [row_low, row_low + 8];
             let query_pos = [start_pos + rows[0], start_pos + rows[1]];
 
-            // Q fragments for 16 rows x 64 dims (4 k16 steps), read once from global
+            // Q fragments for 16 rows x HEAD_DIM dims (HEAD_DIM / 16 k16 steps), read once from global
             let q_pair = |row: usize, dim: usize| -> u32 {
                 if row < token_rows {
                     let index = row * hidden_size + q_head * HEAD_DIM + dim;
@@ -344,7 +353,7 @@ pub mod ops {
             let key_tiles = (start_pos + block_last_row) / PREFILL_KEY_TILE + 1; // causal: tiles past the last query are skipped
             for key_tile in 0..key_tiles {
                 let key_start = key_tile * PREFILL_KEY_TILE;
-                // K and V tiles: 64 rows x 8 chunks = 512 chunks each, 4 per thread
+                // K and V tiles: 64 rows x HEAD_DIM / 8 chunks each, spread over the 128 threads
                 let mut load = 0;
                 #[unroll]
                 while load < PREFILL_KEY_TILE * KV_CHUNKS_PER_ROW / PREFILL_THREADS {
@@ -421,7 +430,13 @@ pub mod ops {
                     let weight = (scores[key_group][slot] - row_max[slot / 2]).exp();
                     scores[key_group][slot] = weight;
                     tile_sum[slot / 2] += weight;
-                    output[key_group][slot] *= correction[slot / 2]; // output has HEAD_DIM / 8 = 8 groups too
+                    element += 1;
+                }
+                let mut element = 0;
+                #[unroll]
+                while element < OUTPUT_ELEMENTS {
+                    let (dim_group, slot) = (element / 4, element % 4);
+                    output[dim_group][slot] *= correction[slot / 2];
                     element += 1;
                 }
                 row_sum[0] = row_sum[0] * correction[0] + tile_sum[0];
@@ -465,7 +480,7 @@ pub mod ops {
             }
             let mut element = 0;
             #[unroll]
-            while element < FRAGMENT_ELEMENTS {
+            while element < OUTPUT_ELEMENTS {
                 let (dim_group, slot) = (element / 4, element % 4);
                 let half = slot / 2;
                 if rows[half] < token_rows {
@@ -684,6 +699,31 @@ pub mod ops {
             }
         }
 
+        /// RMSNorm + projection, no epilogue: output[row] = W[row] · norm(residual). Qwen3's qkv in single-stream
+        /// decode: QK-norm needs a whole head before RoPE, so q, k, v land in `output` and `qk_norm_rows` and
+        /// `rope_kv_batch` (one row) follow.
+        #[kernel]
+        pub fn norm_linear(arena: &[u16], weight_offset: usize, residual: &[f32], norm_weight: &[f32], eps: f32, mut output: DisjointSlice<f32>) {
+            static mut PARTIALS: SharedArray<f32, MAX_WARPS> = SharedArray::UNINIT;
+            let hidden_size = norm_weight.len();
+            // SAFETY: launched with hidden * 4 shared bytes; all threads reach this.
+            let shared_input = unsafe { norm_into_shared(residual, norm_weight, eps, SharedArray::as_raw_mut_ptr(&raw mut PARTIALS)) };
+            let rows = output.len();
+            let row = thread::index_1d().get() / WARP_SIZE;
+            if row >= rows {
+                return;
+            }
+            let vectors_per_row = hidden_size / 8;
+            let Some(weight_vectors) = vector::as_vectors::<U16x8>(&arena[weight_offset..weight_offset + rows * hidden_size]) else { return };
+            let row_vectors = &weight_vectors[row * vectors_per_row..(row + 1) * vectors_per_row];
+            // SAFETY: shared_input holds hidden / 4 quads.
+            let row_sum = warp_sum(unsafe { lane_dot_from_shared(row_vectors, shared_input) });
+            if warp::lane_id() == 0 {
+                // SAFETY: one warp per row.
+                unsafe { *output.get_unchecked_mut(row) = row_sum };
+            }
+        }
+
         /// residual[row] += W[row] · input. Used for o_proj (input = attn) and down (input = activated).
         #[kernel]
         pub fn linear_residual(arena: &[u16], weight_offset: usize, cols: u32, input: &[f32], mut residual: DisjointSlice<f32>) {
@@ -892,9 +932,48 @@ pub mod ops {
     /// Row-wise kernels around the prefill GEMMs. Every GEMM input is BF16, the residual stays f32.
     pub mod prefill {
         use cuda_device::convert::{bf16_to_f32, f32_to_bf16_rne};
-        use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
-        use crate::gpu::kernels::device::{MAX_WARPS, block_sum, rope_pair, silu};
+        use cuda_device::{DisjointSlice, SharedArray, kernel, thread, warp};
+        use crate::gpu::kernels::device::{MAX_WARPS, WARP_SIZE, block_sum, rope_pair, silu, warp_sum};
         use super::attention::HEAD_DIM;
+
+        const DIMS_PER_LANE: usize = HEAD_DIM / WARP_SIZE;
+
+        /// QK-norm (Qwen3), in place on f32 qkv rows [rows, (q_heads + 2 * kv_heads) * HEAD_DIM], before RoPE.
+        /// One warp per (row, head) over the q and k heads: RMSNorm over the head's HEAD_DIM values, times the
+        /// q or k gain. v is left alone. Every path (prefill, batch, single-stream) has its rows in this layout.
+        #[kernel]
+        pub fn qk_norm_rows(q_norm: &[f32], k_norm: &[f32], eps: f32, num_q_heads: u32, num_kv_heads: u32, mut qkv: DisjointSlice<f32>) {
+            let (num_q_heads, num_kv_heads) = (num_q_heads as usize, num_kv_heads as usize);
+            let normed_heads = num_q_heads + num_kv_heads;
+            let qkv_rows = (num_q_heads + 2 * num_kv_heads) * HEAD_DIM;
+            let warp_in_grid = thread::index_1d().get() / WARP_SIZE;
+            let (row, head) = (warp_in_grid / normed_heads, warp_in_grid % normed_heads);
+            if row >= qkv.len() / qkv_rows {
+                return; // whole warp exits together, before the shuffle
+            }
+            let gain = if head < num_q_heads { q_norm } else { k_norm };
+            let lane_dim = warp::lane_id() as usize * DIMS_PER_LANE;
+            let head_start = row * qkv_rows + head * HEAD_DIM;
+            // SAFETY: (row, head) belongs to this warp, and each lane reads and writes only its own DIMS_PER_LANE values.
+            unsafe {
+                let mut values = [0.0f32; DIMS_PER_LANE];
+                let mut sum_of_squares = 0.0f32;
+                let mut slot = 0;
+                #[unroll]
+                while slot < DIMS_PER_LANE {
+                    values[slot] = *qkv.get_unchecked_mut(head_start + lane_dim + slot);
+                    sum_of_squares += values[slot] * values[slot];
+                    slot += 1;
+                }
+                let rms = (eps + warp_sum(sum_of_squares) / HEAD_DIM as f32).sqrt();
+                let mut slot = 0;
+                #[unroll]
+                while slot < DIMS_PER_LANE {
+                    *qkv.get_unchecked_mut(head_start + lane_dim + slot) = values[slot] * gain[lane_dim + slot] / rms;
+                    slot += 1;
+                }
+            }
+        }
 
         /// residual[row] = embedding row token_ids[row * token_stride]. One thread per element.
         /// token_stride = 1 for a prompt, 2 for a batch's [token, position] pairs.
@@ -910,6 +989,56 @@ pub mod ops {
             let token_id = token_ids[row * token_stride as usize] as usize;
             // SAFETY: one thread per element.
             unsafe { *residual.get_unchecked_mut(element) = bf16_to_f32(arena[embed_offset + token_id * hidden_size + col]) };
+        }
+
+        /// Engine write back on prefill rows, after one write layer (`items/engine_write.py`, TailWriter). One block
+        /// per chunk row; a row at position p is tail offset p - tail_start, rows outside the tail exit. Truth
+        /// correction, then known, each `row += scale * written[offset] * (target[verdict] - row · direction) * direction`
+        /// with scale = silu(gate). Tables are [write layers, tail, hidden] and [write layers, tail, 3].
+        #[kernel]
+        pub fn write_tail_rows(truth_directions: &[f32], known_directions: &[f32], truth_targets: &[f32], known_targets: &[f32],
+                               written_offsets: &[f32], truth_scale: f32, known_scale: f32, write_index: u32, verdict: u32,
+                               start_pos: u32, tail_start: u32, mut residual: DisjointSlice<f32>) {
+            static mut PARTIALS: SharedArray<f32, MAX_WARPS> = SharedArray::UNINIT;
+            let tail_length = written_offsets.len();
+            let hidden_size = truth_directions.len() / (truth_targets.len() / 3);
+            let row = thread::blockIdx_x() as usize;
+            let position = start_pos as usize + row;
+            let tail_start = tail_start as usize;
+            if position < tail_start || position >= tail_start + tail_length {
+                return; // whole block exits together, before the block sums
+            }
+            let offset = position - tail_start;
+            let table_row = write_index as usize * tail_length + offset;
+            let row_start = row * hidden_size;
+            let thread_in_block = thread::threadIdx_x() as usize;
+            let block_threads = thread::blockDim_x() as usize;
+            let mut correction_index = 0;
+            while correction_index < 2 {
+                let (directions, targets, scale) = if correction_index == 0 {
+                    (truth_directions, truth_targets, truth_scale)
+                } else {
+                    (known_directions, known_targets, known_scale)
+                };
+                let direction = &directions[table_row * hidden_size..(table_row + 1) * hidden_size];
+                let mut partial_projection = 0.0f32;
+                let mut col = thread_in_block;
+                while col < hidden_size {
+                    // SAFETY: column `col` of this row is read and written by this thread only.
+                    partial_projection += unsafe { *residual.get_unchecked_mut(row_start + col) } * direction[col];
+                    col += block_threads;
+                }
+                // SAFETY: all threads of the block call; PARTIALS has MAX_WARPS slots.
+                let belief = unsafe { block_sum(partial_projection, SharedArray::as_raw_mut_ptr(&raw mut PARTIALS)) };
+                let step = scale * written_offsets[offset] * (targets[table_row * 3 + verdict as usize] - belief);
+                col = thread_in_block;
+                while col < hidden_size {
+                    // SAFETY: as above.
+                    unsafe { *residual.get_unchecked_mut(row_start + col) += step * direction[col] };
+                    col += block_threads;
+                }
+                correction_index += 1;
+            }
         }
 
         /// RMSNorm per row, output rounded to BF16 for the tensor-core GEMM. One block per row.

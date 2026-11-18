@@ -11,3 +11,4 @@ pub mod weights;
 pub mod gpu;
 
 pub mod benchmark;
+pub mod engine;
