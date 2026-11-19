@@ -1,4 +1,4 @@
-// the reasoning engine (ENGINE_SPEC.md): read, assemble, solve, write back
+// the reasoning engine (ENGINE_DESIGN.md): read, assemble, solve, write back
 pub mod assembly;
 pub mod items;
 pub mod probes;

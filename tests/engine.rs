@@ -21,7 +21,7 @@ fn end() -> Word {
     word(Tag::End, None, 1.0)
 }
 
-/// ENGINE_SPEC: "Sam is fep. Sam is not dax if Sam is fep. Whenever Sam is not dax, Sam is wug. Is Sam wug?"
+/// ENGINE_DESIGN example: "Sam is fep. Sam is not dax if Sam is fep. Whenever Sam is not dax, Sam is wug. Is Sam wug?"
 fn spec_example_words() -> Vec<Word> {
     let (fep, dax, wug) = (0, 1, 2);
     let mut words = literal_words(0, fep, true);
@@ -59,7 +59,7 @@ fn spec_example_assembles_and_is_true() {
     assert_eq!(decision.confidence, 0.91);
 }
 
-/// ENGINE_SPEC item 0-206: affirming the consequent, nothing follows about seteba.
+/// ENGINE_DESIGN item 0-206: affirming the consequent, nothing follows about seteba.
 #[test]
 fn affirming_the_consequent_is_unknown_on_every_premise() {
     let (golif, kinado, dipusel, seteba) = (0, 1, 2, 3);

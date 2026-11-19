@@ -56,7 +56,7 @@ cd ../items && python -m pytest
 
 ## Experiments
 
-These are the first tests of the reasoning engine ([ENGINE_SPEC.md](ENGINE_SPEC.md)), run in Python (HF transformers and z3) before the Rust port. The model is Qwen3-1.7B, frozen and non-thinking. Items are made-up-word deduction chains from `items/generate.py`: a chain of rules, one fact, some distractors, and a question whose answer is True, False or Unknown. Probes and gates train on chains of depth 1 to 3, and we test on depth 4 to 12. Scores are debiased accuracy on the 918 test items; chance is 0.33.
+These are the first tests of the reasoning engine ([ENGINE_DESIGN.md](ENGINE_DESIGN.md)), run in Python (HF transformers and z3) before the Rust port. The model is Qwen3-1.7B, frozen and non-thinking. Items are made-up-word deduction chains from `items/generate.py`: a chain of rules, one fact, some distractors, and a question whose answer is True, False or Unknown. Probes and gates train on chains of depth 1 to 3, and we test on depth 4 to 12. Scores are debiased accuracy on the 918 test items; chance is 0.33.
 
 ### 1. The model cannot do two steps, but can use the answer
 
@@ -194,6 +194,20 @@ The trained side model is really a second probe: it learns the task only from ou
 
 Names, properties and punctuation come out right. Condition phrases it has not seen ("Assuming", "on condition", "anytime") and multi-word negations ("far from") do not, and rewording the prompt moves each pool by up to 20 points in no consistent direction. Labelling every word is too hard a task for models this small. Asking the side model to rewrite each sentence into seen wording would suit it better, but that comes close to the side agent writing rules, so it is parked.
 
+### 12. Public benchmarks: the engine cannot read them
+
+The full engine in Rust (`engine_run --partial`, with and without the side model) on three public sets, mapped to our item shape by `items/public_items.py`. A claim to judge becomes a question ("Charlie is kind." becomes "Is Charlie kind?"). Scored by `items/score_engine_runs.py`.
+
+| | Model alone | With engine | Assembled | Written |
+|---|---|---|---|---|
+| ProofWriter, depth 5, open world (600, 3-way) | 0.377 | 0.377 | 37% | 2.3%, 14 of 14 right |
+| PrOntoQA, 5 hops (500, True or False) | 0.506 two-way | 0.506 | 47% | 0 |
+| BoardgameQA (600 of the shorter items, 3-way) | 0.473 | 0.473 | 2% | 0 |
+
+The model alone is at or near chance on all three, so the room is there. The engine never uses it. Every item that assembles has dropped premises, because the rules of all three sets are general: "All quiet things are rough", "If something is kind and rough then it is red", "Each yumpus is aggressive". Our rules name one entity and have one condition, so a rule about "something" or a class has no entity and does not parse. With the rules dropped the query is Unknown and therefore Unclear, and nothing is written. The few writes on ProofWriter are lookups of a stated fact, which the model already gets right. BoardgameQA adds relations ("the coyote swears to the pigeon") and rule priorities, and almost nothing assembles. The side model changes none of this.
+
+So the engine's coverage of these benchmarks is about zero, and the reason is grammar, not reading accuracy: general rules (a variable over everything that fits), conjunctions and relations. That is the first row of the gap table in [ENGINE_DESIGN.md](ENGINE_DESIGN.md).
+
 ## A word on clanker code
 
 I started this project primarily to learn about Rust, and secondly to learn about the inner workings of transformers (and also how to leverage GPU shared memory, which is why we use `cuda-oxide` instead of the more accessible `cutile-rs`). The file [GUIDE.md](GUIDE.md) was built as a reference, and you'll find that the written code often diverges from it. The places where it matches are probably those where the GUIDE side was rewritten to encode the best programming practices. Almost all the code is written by hand, except for some parts (<10%) which are solved problems and standard across the community (like the chat interface).
@@ -206,14 +220,14 @@ Any and all feedback is welcome!
 
 1. [x] Finalize prerequisites, scope out the project
 2. [x] Write a device-independent LLM inference system for Qwen2.5-0.5-Instruct
-3. [ ] Move inference to GPU, by using `cuda-oxide`. Write GPU equivalents for:
+3. [x] Move inference to GPU, by using `cuda-oxide`. Write GPU equivalents for:
 
-   a. [ ] math operations
-     b. [ ] model buffers
-     c. [ ] the forward pass
+   a. [x] math operations
+     b. [x] model buffers
+     c. [x] the forward pass
 4. [ ] Add basic enhancements like CoT
-5. [ ] [baseline] Run tests to see base performance
-6. [ ] Test research ideas
+5. [x] [baseline] Run tests to see base performance
+6. [ ] Test research ideas (in progress: the reasoning engine, [ENGINE_DESIGN.md](ENGINE_DESIGN.md))
 7. [ ] If reasoning does not improve, then this is it. We had a lot of fun building this and learning more about Rust.
 8. [ ] good god this actually worked.
 9. [ ] add RAG and access to the internet.
