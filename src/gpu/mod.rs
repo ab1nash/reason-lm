@@ -1,10 +1,11 @@
-//! GPU backend. Top level: what the model (and later the board) touches, `weights` (upload),
-//! `model` (prefill, decode, batch), `graph` (captured replays). `kernels/` holds the math below it.
+//! GPU backend. Top level: what the model and the board touch, `weights` (upload), `model` (prefill, decode,
+//! batch), `graph` (captured replays), `board` (slot K/V beside the cache). `kernels/` holds the math below it.
 pub mod kernels;
 pub mod bench;
 pub mod weights;
 pub mod model;
 pub mod graph;
+pub mod board;
 
 use std::sync::Arc;
 use cuda_core::CudaContext;

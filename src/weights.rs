@@ -95,6 +95,19 @@ pub fn read_bf16_bits(checkpoint: &[SafeTensors], tensor_name: &str, expected_sh
     u16::from_le_bytes([bf16_bytes[0], bf16_bytes[1]])).collect())
 }
 
+// probe tables are f32, unlike the model's BF16 weights
+pub fn read_f32_vec(tables: &SafeTensors, tensor_name: &str, expected_shape: &[usize]) -> Result<Vec<f32>> {
+    let stored_tensor = tables.tensor(tensor_name)?;
+    if stored_tensor.dtype() != Dtype::F32 {
+        return Err(Error::Dtype(format!("{tensor_name}:{:?}", stored_tensor.dtype())));
+    }
+    if stored_tensor.shape() != expected_shape {
+        return Err(Error::Shape(format!("{tensor_name}: got {:?}, want {expected_shape:?}", stored_tensor.shape())));
+    }
+    Ok(stored_tensor.data().chunks_exact(4).map(|f32_bytes|
+    f32::from_le_bytes([f32_bytes[0], f32_bytes[1], f32_bytes[2], f32_bytes[3]])).collect())
+}
+
 // parse matrix (stored as a sequence of rows anyway)
 fn read_bf16_matrix(checkpoint: &[SafeTensors], tensor_name: &str, rows: usize, cols: usize) -> Result<Matrix> {
     Ok(Matrix {rows, cols, data: read_bf16_vec(checkpoint, tensor_name, &[rows, cols])? })

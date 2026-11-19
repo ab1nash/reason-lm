@@ -56,7 +56,7 @@ cd ../items && python -m pytest
 
 ## Experiments
 
-These are the first tests of the reasoning engine ([ENGINE_DESIGN.md](ENGINE_DESIGN.md)), run in Python (HF transformers and z3) before the Rust port. The model is Qwen3-1.7B, frozen and non-thinking. Items are made-up-word deduction chains from `items/generate.py`: a chain of rules, one fact, some distractors, and a question whose answer is True, False or Unknown. Probes and gates train on chains of depth 1 to 3, and we test on depth 4 to 12. Scores are debiased accuracy on the 918 test items; chance is 0.33.
+These are the first tests of the reasoning engine ([engine-design-tail-write.md](../design/archive/engine-design-tail-write.md)), run in Python (HF transformers and z3) before the Rust port. The model is Qwen3-1.7B, frozen and non-thinking. Items are made-up-word deduction chains from `items/generate.py`: a chain of rules, one fact, some distractors, and a question whose answer is True, False or Unknown. Probes and gates train on chains of depth 1 to 3, and we test on depth 4 to 12. Scores are debiased accuracy on the 918 test items; chance is 0.33.
 
 ### 1. The model cannot do two steps, but can use the answer
 
@@ -206,7 +206,7 @@ The full engine in Rust (`engine_run --partial`, with and without the side model
 
 The model alone is at or near chance on all three, so the room is there. The engine never uses it. Every item that assembles has dropped premises, because the rules of all three sets are general: "All quiet things are rough", "If something is kind and rough then it is red", "Each yumpus is aggressive". Our rules name one entity and have one condition, so a rule about "something" or a class has no entity and does not parse. With the rules dropped the query is Unknown and therefore Unclear, and nothing is written. The few writes on ProofWriter are lookups of a stated fact, which the model already gets right. BoardgameQA adds relations ("the coyote swears to the pigeon") and rule priorities, and almost nothing assembles. The side model changes none of this.
 
-So the engine's coverage of these benchmarks is about zero, and the reason is grammar, not reading accuracy: general rules (a variable over everything that fits), conjunctions and relations. That is the first row of the gap table in [ENGINE_DESIGN.md](ENGINE_DESIGN.md).
+So the engine's coverage of these benchmarks is about zero, and the reason is grammar, not reading accuracy: general rules (a variable over everything that fits), conjunctions and relations. That is the first row of the gap table in [engine-design-tail-write.md](../design/archive/engine-design-tail-write.md).
 
 ## A word on clanker code
 
@@ -227,7 +227,7 @@ Any and all feedback is welcome!
      c. [x] the forward pass
 4. [ ] Add basic enhancements like CoT
 5. [x] [baseline] Run tests to see base performance
-6. [ ] Test research ideas (in progress: the reasoning engine, [ENGINE_DESIGN.md](ENGINE_DESIGN.md))
+6. [ ] Test research ideas (in progress: the reasoning engine, [HLD.md](../design/HLD.md), [LLD.md](../design/LLD.md))
 7. [ ] If reasoning does not improve, then this is it. We had a lot of fun building this and learning more about Rust.
 8. [ ] good god this actually worked.
 9. [ ] add RAG and access to the internet.

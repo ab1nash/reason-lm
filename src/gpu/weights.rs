@@ -1,10 +1,6 @@
-use std::cell::Cell;
 use std::path::Path;
 use cuda_core::{CudaStream, DeviceBuffer};
-use half::bf16;
-use safetensors::SafeTensors;
 use crate::config::Config;
-use crate::engine::probes::read_f32_vec;
 use crate::error::{Error, Result};
 use crate::gpu::kernels::ops::attention::{GROUP_SIZE, HEAD_DIM};
 use crate::weights::{map_checkpoint_files, parse_checkpoint_files, read_bf16_bits, read_bf16_vec};
@@ -54,13 +50,6 @@ pub struct GpuModel {
     pub final_norm: DeviceBuffer<f32>,
 }
 
-/// F32 tensors that replace the checkpoint's at upload (a fine-tuned side model's top layers). A checkpoint
-/// name `model.X` is looked up here as `name_prefix` + `X`. Matrices are rounded to BF16.
-pub struct WeightOverrides<'data> {
-    pub tables: SafeTensors<'data>,
-    pub name_prefix: String,
-}
-
 /// Host staging: all BF16 matrices back to back, each start padded to 128 B.
 struct ArenaBuilder {
     bits: Vec<u16>,
@@ -99,12 +88,6 @@ impl GpuModel {
     /// (fusing qkv, interleaving gate/up), then uploads once. Norm weights and biases are widened to f32.
     /// Fails if the config does not match the compile-time kernel sizes (HEAD_DIM, GROUP_SIZE, 16 B row loads).
     pub fn upload(dir: &Path, stream: &CudaStream) -> Result<Self> {
-        Self::upload_with_overrides(dir, None, stream)
-    }
-
-    /// `upload`, with some tensors taken from `overrides` instead. Fails unless every override tensor under
-    /// `name_prefix` replaced one from the checkpoint.
-    pub fn upload_with_overrides(dir: &Path, overrides: Option<&WeightOverrides>, stream: &CudaStream) -> Result<Self> {
         let cfg = Config::load(&dir.join("config.json"))?;
         if cfg.head_dim() != HEAD_DIM || cfg.group_size() != GROUP_SIZE {
             return Err(Error::Shape(format!("kernels are built for head_dim {HEAD_DIM}, group {GROUP_SIZE}; config has {}, {}", cfg.head_dim(), cfg.group_size())));
@@ -119,27 +102,11 @@ impl GpuModel {
         let kv_width = cfg.num_key_value_heads * cfg.head_dim();
         let intermediate_size = cfg.intermediate_size;
 
-        let replaced_count = Cell::new(0);
-        let override_values = |tensor_name: &str, expected_shape: &[usize]| -> Result<Option<Vec<f32>>> {
-            let Some(overrides) = overrides else { return Ok(None) };
-            let override_name = format!("{}{}", overrides.name_prefix, tensor_name.strip_prefix("model.").unwrap_or(tensor_name));
-            if overrides.tables.tensor(&override_name).is_err() {
-                return Ok(None);
-            }
-            replaced_count.set(replaced_count.get() + 1);
-            Ok(Some(read_f32_vec(&overrides.tables, &override_name, expected_shape)?))
-        };
         let matrix_bits = |tensor_name: &str, rows: usize, cols: usize| -> Result<Vec<u16>> {
-            match override_values(tensor_name, &[rows, cols])? {
-                Some(values) => Ok(values.iter().map(|&value| bf16::from_f32(value).to_bits()).collect()),
-                None => read_bf16_bits(&checkpoint, tensor_name, &[rows, cols]),
-            }
+            read_bf16_bits(&checkpoint, tensor_name, &[rows, cols])
         };
         let vector_values = |tensor_name: &str, element_count: usize| -> Result<Vec<f32>> {
-            match override_values(tensor_name, &[element_count])? {
-                Some(values) => Ok(values),
-                None => read_bf16_vec(&checkpoint, tensor_name, &[element_count]),
-            }
+            read_bf16_vec(&checkpoint, tensor_name, &[element_count])
         };
 
         let mut arena = ArenaBuilder { bits: Vec::new() };
@@ -192,12 +159,6 @@ impl GpuModel {
             });
         }
         let final_norm = DeviceBuffer::from_host(stream, &vector_values("model.norm.weight", hidden_size)?)?;
-        if let Some(overrides) = overrides {
-            let prefixed_count = overrides.tables.names().iter().filter(|override_name| override_name.starts_with(&overrides.name_prefix)).count();
-            if replaced_count.get() != prefixed_count {
-                return Err(Error::Missing(format!("{} of {prefixed_count} override tensors replaced a checkpoint tensor", replaced_count.get())));
-            }
-        }
 
         let arena_device = DeviceBuffer::from_host(stream, &arena.bits)?;
         assert_eq!(arena_device.cu_deviceptr() % 128, 0, "arena base not 128 B aligned");

@@ -17,6 +17,10 @@ pub enum Error {
     BadHeader(String),
     #[error("out of bounds: {0}")]
     OutOfBounds(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("tokenizer: {0}")]
+    Tokenizer(String),
     #[error("safetensors: {0}")]
     SafeTensors(#[from] safetensors::SafeTensorError),
     #[cfg(feature = "gpu")]

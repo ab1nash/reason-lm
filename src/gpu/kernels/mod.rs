@@ -300,9 +300,12 @@ pub mod ops {
         /// Warp w owns query rows w*16 .. w*16+16 of its block. Query row i sits at position start_pos + i and
         /// attends cache rows 0..=start_pos + i: earlier turns plus this chunk. Scores never leave registers.
         /// `cache_base` = element offset of this sequence's cache rows (0 single-stream).
+        /// Then, if `board_rows` > 0, one more key tile: the slot board's first `board_rows` rows, unmasked (every
+        /// board row sits at a position before every query row). With no board rows the result is unchanged bit for bit.
         #[kernel]
         pub fn attention_prefill(q_bits: &[u16], k_cache: &[u16], v_cache: &[u16], start_pos: u32, token_rows: u32,
-                                 num_kv_heads: u32, max_ctx: u32, cache_base: usize, mut attn_bits: DisjointSlice<u16>) {
+                                 num_kv_heads: u32, max_ctx: u32, cache_base: usize, board_keys: &[u16], board_values: &[u16],
+                                 board_rows: u32, mut attn_bits: DisjointSlice<u16>) {
             static mut K_TILE: SharedArray<u32, KV_TILE_WORDS, 128> = SharedArray::UNINIT;
             static mut V_TILE: SharedArray<u32, KV_TILE_WORDS, 128> = SharedArray::UNINIT;
             let k_tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut K_TILE) };
@@ -351,8 +354,16 @@ pub mod ops {
 
             let block_last_row = ((query_tile + 1) * PREFILL_QUERY_ROWS).min(token_rows) - 1;
             let key_tiles = (start_pos + block_last_row) / PREFILL_KEY_TILE + 1; // causal: tiles past the last query are skipped
-            for key_tile in 0..key_tiles {
-                let key_start = key_tile * PREFILL_KEY_TILE;
+            let board_rows = board_rows as usize;
+            let tile_count = key_tiles + (board_rows > 0) as usize;
+            for tile_index in 0..tile_count {
+                let on_board = tile_index == key_tiles;
+                let key_start = if on_board { 0 } else { tile_index * PREFILL_KEY_TILE };
+                let (key_source, value_source, source_base, source_rows) = if on_board {
+                    (board_keys.as_ptr(), board_values.as_ptr(), 0, board_rows)
+                } else {
+                    (k_cache.as_ptr(), v_cache.as_ptr(), cache_base, max_ctx)
+                };
                 // K and V tiles: 64 rows x HEAD_DIM / 8 chunks each, spread over the 128 threads
                 let mut load = 0;
                 #[unroll]
@@ -360,13 +371,13 @@ pub mod ops {
                     let chunk_index = thread_in_block + load * PREFILL_THREADS;
                     let (row, chunk) = (chunk_index / KV_CHUNKS_PER_ROW, chunk_index % KV_CHUNKS_PER_ROW);
                     let key_pos = key_start + row;
-                    let valid = key_pos < max_ctx;
-                    let source_index = cache_base + (if valid { key_pos } else { 0 }) * kv_width + kv_head * HEAD_DIM + chunk * 8;
+                    let valid = key_pos < source_rows;
+                    let source_index = source_base + (if valid { key_pos } else { 0 }) * kv_width + kv_head * HEAD_DIM + chunk * 8;
                     let source_bytes = if valid { 16 } else { 0 };
                     // SAFETY: 16 B aligned chunk inside this tile; source in bounds (row 0 when invalid, 0 bytes copied).
                     unsafe {
-                        cp_async_cg_zfill_16(k_tile.add(kv_tile_word(row, chunk)), k_cache.as_ptr().add(source_index).cast(), source_bytes);
-                        cp_async_cg_zfill_16(v_tile.add(kv_tile_word(row, chunk)), v_cache.as_ptr().add(source_index).cast(), source_bytes);
+                        cp_async_cg_zfill_16(k_tile.add(kv_tile_word(row, chunk)), key_source.add(source_index).cast(), source_bytes);
+                        cp_async_cg_zfill_16(v_tile.add(kv_tile_word(row, chunk)), value_source.add(source_index).cast(), source_bytes);
                     }
                     load += 1;
                 }
@@ -397,7 +408,7 @@ pub mod ops {
                     k_step += 1;
                 }
 
-                // scale, causal mask, per-row tile max
+                // scale, mask (causal on the cache, row count on the board), per-row tile max
                 let mut tile_max = [f32::MIN; 2];
                 let mut element = 0;
                 #[unroll]
@@ -405,7 +416,8 @@ pub mod ops {
                     let (key_group, slot) = (element / 4, element % 4);
                     let half = slot / 2;
                     let key_pos = key_start + key_group * 8 + thread_in_group * 2 + slot % 2;
-                    let value = if key_pos <= query_pos[half] { scores[key_group][slot] * scale } else { f32::NEG_INFINITY };
+                    let visible = if on_board { key_pos < board_rows } else { key_pos <= query_pos[half] };
+                    let value = if visible { scores[key_group][slot] * scale } else { f32::NEG_INFINITY };
                     scores[key_group][slot] = value;
                     tile_max[half] = tile_max[half].max(value);
                     element += 1;
@@ -991,56 +1003,6 @@ pub mod ops {
             unsafe { *residual.get_unchecked_mut(element) = bf16_to_f32(arena[embed_offset + token_id * hidden_size + col]) };
         }
 
-        /// Engine write back on prefill rows, after one write layer (`items/engine_write.py`, TailWriter). One block
-        /// per chunk row; a row at position p is tail offset p - tail_start, rows outside the tail exit. Truth
-        /// correction, then known, each `row += scale * written[offset] * (target[verdict] - row · direction) * direction`
-        /// with scale = silu(gate). Tables are [write layers, tail, hidden] and [write layers, tail, 3].
-        #[kernel]
-        pub fn write_tail_rows(truth_directions: &[f32], known_directions: &[f32], truth_targets: &[f32], known_targets: &[f32],
-                               written_offsets: &[f32], truth_scale: f32, known_scale: f32, write_index: u32, verdict: u32,
-                               start_pos: u32, tail_start: u32, mut residual: DisjointSlice<f32>) {
-            static mut PARTIALS: SharedArray<f32, MAX_WARPS> = SharedArray::UNINIT;
-            let tail_length = written_offsets.len();
-            let hidden_size = truth_directions.len() / (truth_targets.len() / 3);
-            let row = thread::blockIdx_x() as usize;
-            let position = start_pos as usize + row;
-            let tail_start = tail_start as usize;
-            if position < tail_start || position >= tail_start + tail_length {
-                return; // whole block exits together, before the block sums
-            }
-            let offset = position - tail_start;
-            let table_row = write_index as usize * tail_length + offset;
-            let row_start = row * hidden_size;
-            let thread_in_block = thread::threadIdx_x() as usize;
-            let block_threads = thread::blockDim_x() as usize;
-            let mut correction_index = 0;
-            while correction_index < 2 {
-                let (directions, targets, scale) = if correction_index == 0 {
-                    (truth_directions, truth_targets, truth_scale)
-                } else {
-                    (known_directions, known_targets, known_scale)
-                };
-                let direction = &directions[table_row * hidden_size..(table_row + 1) * hidden_size];
-                let mut partial_projection = 0.0f32;
-                let mut col = thread_in_block;
-                while col < hidden_size {
-                    // SAFETY: column `col` of this row is read and written by this thread only.
-                    partial_projection += unsafe { *residual.get_unchecked_mut(row_start + col) } * direction[col];
-                    col += block_threads;
-                }
-                // SAFETY: all threads of the block call; PARTIALS has MAX_WARPS slots.
-                let belief = unsafe { block_sum(partial_projection, SharedArray::as_raw_mut_ptr(&raw mut PARTIALS)) };
-                let step = scale * written_offsets[offset] * (targets[table_row * 3 + verdict as usize] - belief);
-                col = thread_in_block;
-                while col < hidden_size {
-                    // SAFETY: as above.
-                    unsafe { *residual.get_unchecked_mut(row_start + col) += step * direction[col] };
-                    col += block_threads;
-                }
-                correction_index += 1;
-            }
-        }
-
         /// RMSNorm per row, output rounded to BF16 for the tensor-core GEMM. One block per row.
         #[kernel]
         pub fn rmsnorm_rows_bf16(input: &[f32], weight: &[f32], eps: f32, mut output_bits: DisjointSlice<u16>) {
@@ -1107,6 +1069,39 @@ pub mod ops {
                     *cache_start.add(cache_index) = f32_to_bf16_rne(first_value);
                     *cache_start.add(cache_index + half) = f32_to_bf16_rne(second_value);
                 }
+            }
+        }
+
+        /// Slot rows after the qkv GEMM, all at one position: RoPE on k, then k and v rounded into board rows
+        /// 0..token_rows. One thread per (row, pair) over the k and v heads; q is not used.
+        #[kernel]
+        pub fn rope_board_rows(qkv: &[f32], rope_table: &[f32], position: u32, token_rows: u32, num_q_heads: u32, num_kv_heads: u32,
+                               mut board_keys: DisjointSlice<u16>, mut board_values: DisjointSlice<u16>) {
+            let half = HEAD_DIM / 2;
+            let (num_q_heads, num_kv_heads) = (num_q_heads as usize, num_kv_heads as usize);
+            let qkv_rows = (num_q_heads + 2 * num_kv_heads) * HEAD_DIM;
+            let pairs_per_row = num_kv_heads * HEAD_DIM; // k heads then v heads, half a head of pairs each
+            let index = thread::index_1d().get();
+            if index >= token_rows as usize * pairs_per_row {
+                return;
+            }
+            let (row, pair_index) = (index / pairs_per_row, index % pairs_per_row);
+            let (kv_head_slot, pair_in_head) = (pair_index / half, pair_index % half);
+            let is_key = kv_head_slot < num_kv_heads;
+            let kv_head = if is_key { kv_head_slot } else { kv_head_slot - num_kv_heads };
+            let first = row * qkv_rows + (num_q_heads + kv_head_slot) * HEAD_DIM + pair_in_head;
+            let (first_value, second_value) = if is_key {
+                let table_index = (position as usize * half + pair_in_head) * 2;
+                rope_pair(qkv[first], qkv[first + half], rope_table[table_index], rope_table[table_index + 1])
+            } else {
+                (qkv[first], qkv[first + half])
+            };
+            let board_index = (row * num_kv_heads + kv_head) * HEAD_DIM + pair_in_head;
+            // SAFETY: (row, k or v head, pair) is unique per thread; the board holds at least token_rows rows.
+            unsafe {
+                let board_start = if is_key { board_keys.as_mut_ptr() } else { board_values.as_mut_ptr() };
+                *board_start.add(board_index) = f32_to_bf16_rne(first_value);
+                *board_start.add(board_index + half) = f32_to_bf16_rne(second_value);
             }
         }
 

@@ -16,16 +16,12 @@ name = "gpu_bench"
 required-features = ["gpu"]
 
 [[bin]]
-name = "engine_run"
-required-features = ["gpu"]
-
-[[bin]]
-name = "side_run"
-required-features = ["gpu"]
-
-[[bin]]
 name = "gemm_baseline"
 required-features = ["cublas-baseline"]
+
+[[bin]]
+name = "engine_run"
+required-features = ["gpu"]
 
 [dependencies]
 cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }

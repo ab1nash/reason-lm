@@ -11,6 +11,7 @@ pub struct Item {
     /// "True", "False" or "Unknown"
     pub label: String,
     /// where the context splits into separate paragraphs (two-turn items)
+    #[serde(default)]
     pub turn_breaks: Vec<usize>,
 }
 

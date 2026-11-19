@@ -1,93 +1,129 @@
+use crate::engine::program::{AtomKey, Literal, Program, Scope};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use z3::ast::Bool;
 use z3::{SatResult, Solver};
-use crate::engine::assembly::{Literal, Program, Statement};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What the premises settle about an atom or a query.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Truth { True, False, Unknown, Both }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Verdict {
-    pub truth: Truth,
-    pub rests_on: Vec<usize>, // statement indices, sorted
+/// Why no board is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Abstain { NoEntity, Both, Dropped }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BoardAtom { pub atom: AtomKey, pub truth: Truth }
+
+/// The program's facts and grounded rules asserted in one solver, with one z3 variable per atom.
+struct Premises {
+    solver: Solver,
+    variables: HashMap<AtomKey, Bool>,
 }
 
-/// What the engine would write for the query.
-#[derive(Clone, Debug)]
-pub struct QueryDecision {
-    pub verdict: Verdict,
-    /// Unknown after a dropped premise: the missing premise may have decided it, so it is never written
-    pub unclear: bool,
-    /// lowest statement confidence over `rests_on` and the query itself
-    pub confidence: f32,
-}
-
-/// z3 entailment per atom, as `engine_pipeline.solve`. Each premise is asserted with its own tracker; an atom
-/// is proved when the premises plus its negation are unsat, and the unsat core names the premises the proof used.
-/// True / False when only one side is proved, Both when both are (the premises contradict), Unknown when
-/// neither, resting on every premise. One verdict per entry of `atoms`, in that order.
-pub fn solve(program: &Program, atoms: &[usize]) -> Vec<Verdict> {
-    let solver = Solver::new();
-    let atom_variables: Vec<Bool> = (0..program.atoms.len()).map(|atom| Bool::new_const(format!("atom_{atom}"))).collect();
-    let literal_formula = |literal: &Literal| {
-        if literal.positive { atom_variables[literal.atom].clone() } else { atom_variables[literal.atom].not() }
-    };
-    let mut trackers = Vec::new();
-    let mut premise_statements = Vec::new();
-    for statement_index in 0..program.statements.len() {
-        let formula = match &program.statements[statement_index] {
-            Statement::Fact(literal) => literal_formula(literal),
-            Statement::Rule { body, head } => literal_formula(body).implies(literal_formula(head)),
-            Statement::Query(_) => continue,
-        };
-        let tracker = Bool::new_const(format!("statement_{statement_index}"));
-        solver.assert_and_track(formula, &tracker);
-        trackers.push(tracker);
-        premise_statements.push(statement_index);
+impl Premises {
+    fn variable(&mut self, atom: AtomKey) -> Bool {
+        self.variables.entry(atom)
+            .or_insert_with(|| Bool::new_const(format!("atom_{}_{}", atom.entity, atom.predicate)))
+            .clone()
     }
 
-    // statements a proof of `goal` needs, or None when the premises do not prove it
-    let proof_core = |goal: Bool| -> Option<Vec<usize>> {
-        if solver.check_assumptions(&[goal.not()]) != SatResult::Unsat {
-            return None;
-        }
-        let unsat_core = solver.get_unsat_core();
-        let mut core_statements = Vec::new();
-        for tracker_index in 0..trackers.len() {
-            if unsat_core.contains(&trackers[tracker_index]) {
-                core_statements.push(premise_statements[tracker_index]);
-            }
-        }
-        Some(core_statements)
-    };
+    fn formula(&mut self, entity: usize, literal: &Literal) -> Bool {
+        let variable = self.variable(AtomKey { entity, predicate: literal.predicate });
+        if literal.positive { variable } else { variable.not() }
+    }
 
-    atoms.iter().map(|&atom| {
-        let true_core = proof_core(atom_variables[atom].clone());
-        let false_core = proof_core(atom_variables[atom].not());
-        match (true_core, false_core) {
-            (Some(true_core), Some(false_core)) => {
-                let mut rests_on = true_core;
-                rests_on.extend(false_core);
-                rests_on.sort();
-                rests_on.dedup();
-                Verdict { truth: Truth::Both, rests_on }
+    /// Facts, and rules grounded as `edge_read.solve_query` does: scope all over every entity in
+    /// `entities`, scope entity on its own entity only. A fact or rule without an entity says nothing.
+    fn new(program: &Program, entities: &BTreeSet<usize>) -> Self {
+        let mut premises = Premises { solver: Solver::new(), variables: HashMap::new() };
+        for fact in &program.facts {
+            if let Some(entity) = fact.entity {
+                let formula = premises.formula(entity, &fact.literal);
+                premises.solver.assert(formula);
             }
-            (Some(true_core), None) => Verdict { truth: Truth::True, rests_on: true_core },
-            (None, Some(false_core)) => Verdict { truth: Truth::False, rests_on: false_core },
-            (None, None) => Verdict { truth: Truth::Unknown, rests_on: premise_statements.clone() },
         }
-    }).collect()
+        for rule in &program.rules {
+            let grounded: Vec<usize> = match (rule.scope, rule.entity) {
+                (Scope::All, _) => entities.iter().copied().collect(),
+                (Scope::Entity, entity) => entity.into_iter().collect(),
+            };
+            for entity in grounded {
+                let body: Vec<Bool> = rule.body.iter().map(|literal| premises.formula(entity, literal)).collect();
+                let head = premises.formula(entity, &rule.head);
+                premises.solver.assert(Bool::and(&body).implies(head));
+            }
+        }
+        premises
+    }
+
+    /// The premises plus the negation of `goal` are unsat.
+    fn proves(&self, goal: &Bool) -> bool {
+        self.solver.check_assumptions(&[goal.not()]) == SatResult::Unsat
+    }
+
+    fn truth(&mut self, atom: AtomKey) -> Truth {
+        let variable = self.variable(atom);
+        match (self.proves(&variable), self.proves(&variable.not())) {
+            (true, true) => Truth::Both,
+            (true, false) => Truth::True,
+            (false, true) => Truth::False,
+            (false, false) => Truth::Unknown,
+        }
+    }
 }
 
-/// The query's verdict and confidence, as `engine_pipeline.engine_decision`. The query is the last statement.
-pub fn decide_query(program: &Program) -> QueryDecision {
-    let query_statement = program.statements.len() - 1;
-    let Statement::Query(query_atom) = program.statements[query_statement] else {
-        panic!("assemble always ends a program with its query");
-    };
-    let verdict = solve(program, &[query_atom]).remove(0);
-    let unclear = verdict.truth == Truth::Unknown && program.dropped > 0;
-    let confidence = verdict.rests_on.iter().chain([&query_statement])
-        .map(|&statement| program.statement_confidence[statement])
-        .fold(f32::INFINITY, f32::min);
-    QueryDecision { verdict, unclear, confidence }
+/// Every entity a fact, a rule or the query names, plus the entities of `atoms`.
+fn named_entities(program: &Program, atoms: &[AtomKey]) -> BTreeSet<usize> {
+    let fact_entities = program.facts.iter().filter_map(|fact| fact.entity);
+    let rule_entities = program.rules.iter().filter_map(|rule| rule.entity);
+    fact_entities.chain(rule_entities).chain(program.query.entity)
+        .chain(atoms.iter().map(|atom| atom.entity)).collect()
+}
+
+/// Truth of each atom under the program, in the order given: `graph_engine.solve_atoms`.
+pub fn solve_atoms(program: &Program, atoms: &[AtomKey]) -> Vec<Truth> {
+    let mut premises = Premises::new(program, &named_entities(program, atoms));
+    atoms.iter().map(|&atom| premises.truth(atom)).collect()
+}
+
+/// Truth of the query literal, Unknown with no query entity: `edge_read.solve_query`.
+pub fn solve_query(program: &Program) -> Truth {
+    let Some(query_atom) = program.query.atom() else { return Truth::Unknown };
+    match (solve_atoms(program, &[query_atom])[0], program.query.positive) {
+        (Truth::True, false) => Truth::False,
+        (Truth::False, false) => Truth::True,
+        (truth, _) => truth,
+    }
+}
+
+/// Truth of the query's atom (a negated query maps to its atom's opposite), or why nothing is
+/// written: `kv_slot_engine.solver_truth`.
+pub fn query_atom_truth(program: &Program) -> Result<Truth, Abstain> {
+    let query_atom = program.query.atom().ok_or(Abstain::NoEntity)?;
+    match solve_atoms(program, &[query_atom])[0] {
+        Truth::Both => Err(Abstain::Both),
+        Truth::Unknown if program.dropped > 0 => Err(Abstain::Dropped),
+        truth => Ok(truth),
+    }
+}
+
+/// The atoms written to the board: the query atom first, then the others sorted by (entity,
+/// predicate). Both atoms are left out, and Unknown ones after a dropped group:
+/// `kv_slot_engine.solved_atoms`. No size cap.
+pub fn board_atoms(program: &Program) -> Result<Vec<BoardAtom>, Abstain> {
+    query_atom_truth(program)?;
+    let query_atom = program.query.atom().ok_or(Abstain::NoEntity)?;
+    let mut atoms = program.mentioned_atoms();
+    atoms.retain(|&atom| atom != query_atom);
+    atoms.insert(0, query_atom);
+    let truths = solve_atoms(program, &atoms);
+    Ok((0..atoms.len())
+        .map(|atom_index| BoardAtom { atom: atoms[atom_index], truth: truths[atom_index] })
+        .filter(|board_atom| match board_atom.truth {
+            Truth::Both => false,
+            Truth::Unknown => program.dropped == 0,
+            _ => true,
+        })
+        .collect())
 }

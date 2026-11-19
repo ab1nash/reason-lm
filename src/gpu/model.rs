@@ -18,9 +18,8 @@ use crate::gpu::kernels::ops::attention::{ATTENTION_CHUNK, ATTENTION_WARPS, GROU
 use crate::gpu::kernels::ops::batch::BATCH;
 use crate::gpu::kernels::ops::gemm::{GEMM_THREADS, TILE_K, TILE_M, TILE_N};
 use crate::gpu::kernels::ops::sample::TOP_K;
+use crate::gpu::board::SlotBoard;
 use crate::gpu::weights::{GpuLayer, GpuMatrix, GpuModel};
-use crate::engine::write_back::WriteBack;
-
 pub const GEMV_BLOCK_THREADS: u32 = 256;
 /// Grid of the grid-stride logits kernel: 8 blocks per SM on the 46-SM RTX 3070.
 const LOGITS_BLOCKS: usize = 46 * 8;
@@ -49,6 +48,8 @@ pub struct GpuState {
     pub position_offset: usize,
     // opt-in probe: residual after each layer, copied (with a sync) when Some. Never set while capturing a graph.
     pub layer_outputs: Option<Vec<Vec<f32>>>,
+    /// Solved atoms as extra K/V rows that prefill attends to. Decode does not read it yet.
+    pub board: Option<SlotBoard>,
 }
 
 /// cos and sin per (position, pair), same f32 formula as `ops::rope`, so angles match bit for bit.
@@ -97,7 +98,18 @@ impl GpuState {
             position: 0,
             position_offset: 0,
             layer_outputs: None,
+            board: None,
         })
+    }
+
+    /// Back to position 0 with no offset and an empty board, for a new prompt. Old cache rows stay but are
+    /// never read again: attention reads rows up to the current position only.
+    pub fn restart(&mut self) {
+        self.position = 0;
+        self.position_offset = 0;
+        if let Some(board) = &mut self.board {
+            board.clear();
+        }
     }
 }
 
@@ -142,7 +154,7 @@ fn launch_attention(kernels: &Kernels, stream: &CudaStream, state: &mut GpuState
 }
 
 /// QK-norm on `token_rows` f32 qkv rows, if the layer has it (Qwen3). One warp per q or k head of each row.
-fn launch_qk_norm(kernels: &Kernels, stream: &CudaStream, model: &GpuModel, layer: &GpuLayer, token_rows: usize,
+pub(crate) fn launch_qk_norm(kernels: &Kernels, stream: &CudaStream, model: &GpuModel, layer: &GpuLayer, token_rows: usize,
                   qkv: &mut DeviceBuffer<f32>) -> Result<()> {
     let (Some(q_norm), Some(k_norm)) = (&layer.q_norm, &layer.k_norm) else { return Ok(()) };
     let cfg = &model.cfg;
@@ -182,8 +194,23 @@ pub struct PrefillScratch {
     // opt-in probe: every residual row after each layer, [max_prompt, hidden] per layer, copied (with a sync) when
     // Some. Holds the last chunk only. Never set while capturing a graph.
     pub layer_outputs: Option<Vec<Vec<f32>>>,
-    // opt-in engine write back: the verdict added into the tail rows after each write layer, when Some
-    pub write_back: Option<WriteBack>,
+    // opt-in engine probes, same rules: the residual entering each layer (index 0 = embeddings, HF hidden_states[l]),
+    // and the rotated query rows of chosen layers
+    pub layer_inputs: Option<Vec<Vec<f32>>>,
+    pub query_probe: Option<QueryProbe>,
+}
+
+/// BF16 query rows after RoPE, [max_prompt, attention_width] per listed layer, as attention reads them.
+pub struct QueryProbe {
+    pub layers: Vec<usize>,
+    pub rows: Vec<Vec<u16>>,
+}
+
+impl QueryProbe {
+    pub fn new(layers: Vec<usize>, model: &GpuModel, max_prompt: usize) -> Self {
+        let rows = vec![vec![0; max_prompt * model.cfg.attention_width()]; layers.len()];
+        QueryProbe { layers, rows }
+    }
 }
 
 impl PrefillScratch {
@@ -206,7 +233,8 @@ impl PrefillScratch {
             activated_bits: DeviceBuffer::zeroed(stream, max_prompt * intermediate_size)?,
             no_bias: DeviceBuffer::zeroed(stream, 0)?,
             layer_outputs: None,
-            write_back: None,
+            layer_inputs: None,
+            query_probe: None,
         })
     }
 }
@@ -344,10 +372,12 @@ impl GpuModel {
     /// Per layer: RMSNorm -> qkv GEMM (+bias) -> RoPE, KV write -> causal attention over cache rows
     /// 0..=position -> o GEMM added into the residual -> RMSNorm -> gate_up GEMM -> silu * up -> down GEMM added
     /// into the residual. Every GEMM input is BF16; the residual is f32. Rows of one chunk see each other
-    /// causally and see every earlier cache row, so a prompt can be split across calls.
+    /// causally and see every earlier cache row, so a prompt can be split across calls. With a board, every row
+    /// also sees the board's rows.
     pub fn prefill_layers(&self, kernels: &Kernels, stream: &CudaStream, scratch: &mut PrefillScratch, token_ids: &[u32],
                           start_pos: usize, position_offset: usize, rope_table: &DeviceBuffer<f32>,
-                          k_cache: &mut [DeviceBuffer<u16>], v_cache: &mut [DeviceBuffer<u16>], cache_base: usize, max_ctx: usize) -> Result<()> {
+                          k_cache: &mut [DeviceBuffer<u16>], v_cache: &mut [DeviceBuffer<u16>], cache_base: usize, max_ctx: usize,
+                          board: Option<&SlotBoard>) -> Result<()> {
         let token_rows = token_ids.len();
         if token_rows == 0 || token_rows > scratch.max_prompt {
             return Err(Error::OutOfBounds(format!("prompt chunk of {token_rows} rows, scratch holds {}", scratch.max_prompt)));
@@ -372,6 +402,9 @@ impl GpuModel {
                 &scratch.token_ids, 1, token_rows as u32, hidden_size as u32, &mut scratch.residual)?;
         }
         for (layer_index, layer) in self.layers.iter().enumerate() {
+            if let Some(layer_inputs) = &mut scratch.layer_inputs {
+                scratch.residual.copy_to_host(stream, &mut layer_inputs[layer_index])?; // syncs: probe only
+            }
             unsafe { kernels.prefill.rmsnorm_rows_bf16(stream, rows_config, &scratch.residual, &layer.attn_norm, cfg.rms_norm_eps, &mut scratch.normed_bits)? };
             launch_gemm(kernels, stream, self, &layer.qkv, token_rows, &scratch.normed_bits, &layer.qkv_bias, false, &mut scratch.qkv)?;
             launch_qk_norm(kernels, stream, self, layer, token_rows, &mut scratch.qkv)?;
@@ -379,8 +412,21 @@ impl GpuModel {
                 kernels.prefill.rope_kv_rows(stream, launch_per_element(token_rows * layer.qkv.rows / 2, 256), &scratch.qkv, rope_table,
                     start_pos as u32, position_offset as u32, token_rows as u32, num_q_heads as u32, num_kv_heads as u32, cache_base,
                     &mut scratch.q_bits, &mut k_cache[layer_index], &mut v_cache[layer_index])?;
+            }
+            if let Some(query_probe) = &mut scratch.query_probe {
+                if let Some(probe_index) = query_probe.layers.iter().position(|&probed_layer| probed_layer == layer_index) {
+                    scratch.q_bits.copy_to_host(stream, &mut query_probe.rows[probe_index])?; // syncs: probe only
+                }
+            }
+            // no board: the cache stands in for the board buffers, which are never read with 0 rows
+            let (board_keys, board_values, board_rows) = match board {
+                Some(board) => (&board.keys[layer_index], &board.values[layer_index], board.row_count),
+                None => (&k_cache[layer_index], &v_cache[layer_index], 0),
+            };
+            unsafe {
                 kernels.attention.attention_prefill(stream, attention_config, &scratch.q_bits, &k_cache[layer_index], &v_cache[layer_index],
-                    start_pos as u32, token_rows as u32, num_kv_heads as u32, max_ctx as u32, cache_base, &mut scratch.attn_bits)?;
+                    start_pos as u32, token_rows as u32, num_kv_heads as u32, max_ctx as u32, cache_base, board_keys, board_values,
+                    board_rows as u32, &mut scratch.attn_bits)?;
             }
             launch_gemm(kernels, stream, self, &layer.o, token_rows, &scratch.attn_bits, &scratch.no_bias, true, &mut scratch.residual)?;
             unsafe { kernels.prefill.rmsnorm_rows_bf16(stream, rows_config, &scratch.residual, &layer.mlp_norm, cfg.rms_norm_eps, &mut scratch.normed_bits)? };
@@ -391,10 +437,6 @@ impl GpuModel {
 
             if let Some(layer_outputs) = &mut scratch.layer_outputs {
                 scratch.residual.copy_to_host(stream, &mut layer_outputs[layer_index])?; // syncs: probe only
-            }
-            // after the probe copy: HF's hidden_states are recorded before the write hooks run
-            if let Some(write_back) = &scratch.write_back {
-                write_back.enqueue(kernels, stream, layer_index, start_pos, token_rows, &mut scratch.residual)?;
             }
         }
         Ok(())
@@ -412,7 +454,7 @@ impl GpuModel {
         }
         for chunk_ids in token_ids.chunks(scratch.max_prompt) {
             self.prefill_layers(kernels, stream, scratch, chunk_ids, state.position, state.position_offset, &state.rope_table,
-                                &mut state.k_cache, &mut state.v_cache, 0, state.max_ctx)?;
+                                &mut state.k_cache, &mut state.v_cache, 0, state.max_ctx, state.board.as_ref())?;
             state.position += chunk_ids.len();
         }
         let last_chunk_rows = (token_ids.len() - 1) % scratch.max_prompt + 1;
@@ -449,6 +491,9 @@ impl GpuModel {
     /// the residual -> norm + gate_up + silu (fused) -> down added into the residual. All activations are f32;
     /// only weights and the KV cache are BF16. Then final norm + logits for the one row.
     pub fn enqueue_token(&self, kernels: &Kernels, stream: &CudaStream, state: &mut GpuState) -> Result<()> {
+        if state.board.as_ref().is_some_and(|board| board.row_count > 0) {
+            return Err(Error::Unsupported("decode does not read the slot board yet".into()));
+        }
         let cfg = &self.cfg;
         let hidden_size = cfg.hidden_size;
         let warps_per_block = GEMV_BLOCK_THREADS as usize / WARP_SIZE;
@@ -519,7 +564,7 @@ impl GpuModel {
         let mut start_pos = 0;
         for chunk_ids in token_ids.chunks(scratch.max_prompt) {
             self.prefill_layers(kernels, stream, scratch, chunk_ids, start_pos, batch.position_offset, &batch.rope_table,
-                                &mut batch.k_cache, &mut batch.v_cache, batch_row * batch.max_ctx * kv_width, batch.max_ctx)?;
+                                &mut batch.k_cache, &mut batch.v_cache, batch_row * batch.max_ctx * kv_width, batch.max_ctx, None)?;
             start_pos += chunk_ids.len();
         }
         let last_chunk_rows = (prompt_length - 1) % scratch.max_prompt + 1;
