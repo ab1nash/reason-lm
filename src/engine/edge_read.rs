@@ -1,5 +1,5 @@
 use crate::engine::items::Field;
-use crate::engine::passes::ReadPass;
+use crate::engine::passes::PromptPass;
 use crate::engine::program::{Fact, Literal, Program, Query, Rule, Scope};
 use crate::engine::words::Word;
 use crate::error::Result;
@@ -90,14 +90,6 @@ pub struct Reading {
     pub program: Option<Program>,
 }
 
-/// The word's last-token row, divided by its RMS (`engine_probes.normalized`).
-pub fn word_row(pass: &ReadPass, word: &Word) -> Vec<f32> {
-    let hidden_size = pass.read_rows.len() / pass.token_count;
-    let row = &pass.read_rows[word.last_token * hidden_size..(word.last_token + 1) * hidden_size];
-    let root_mean_square = (row.iter().map(|value| value * value).sum::<f32>() / hidden_size as f32).sqrt();
-    row.iter().map(|value| value / root_mean_square).collect()
-}
-
 /// Per word, the word closing its statement: the first boundary at or after it in the context (else the last context
 /// word), the question's last word in the question; as `edge_read.statement_ends`.
 pub fn statement_ends(words: &[Word], boundaries: &[Option<bool>]) -> Vec<Option<usize>> {
@@ -145,7 +137,7 @@ impl EdgeRead {
         })
     }
 
-    /// Sorted layers of the identity heads, what `read_pass` captures.
+    /// Sorted layers of the identity heads, what the prompt pass captures.
     pub fn identity_layers(&self) -> Vec<usize> {
         let mut layers: Vec<usize> = self.identity_heads.iter().map(|&(layer, _)| layer).collect();
         layers.sort();
@@ -153,11 +145,19 @@ impl EdgeRead {
         layers
     }
 
+    /// The word's last-token row after the read layer, divided by its RMS (`engine_probes.normalized`).
+    pub fn word_row(&self, pass: &PromptPass, word: &Word) -> Vec<f32> {
+        let hidden_size = pass.hidden_size;
+        let row = &pass.layer_output(self.read_layer)[word.last_token * hidden_size..(word.last_token + 1) * hidden_size];
+        let root_mean_square = (row.iter().map(|value| value * value).sum::<f32>() / hidden_size as f32).sqrt();
+        row.iter().map(|value| value / root_mean_square).collect()
+    }
+
     /// Mean over the identity heads of the attention from `later_word`'s last token, summed over each earlier word's
     /// tokens (`edge_read.identity_scores`). A head's attention is the softmax over keys 0..=query token, from BF16 bits.
-    fn identity_scores(&self, pass: &ReadPass, words: &[Word], later_word: usize, earlier_words: &[usize]) -> Vec<f32> {
+    fn identity_scores(&self, pass: &PromptPass, words: &[Word], later_word: usize, earlier_words: &[usize]) -> Vec<f32> {
         let query_token = words[later_word].last_token;
-        let (query_width, key_width) = (pass.queries[0].len() / pass.token_count, pass.keys[0].len() / pass.token_count);
+        let (query_width, key_width) = (pass.queries[0].len() / pass.positions(), pass.keys[0].len() / pass.positions());
         let mut scores = vec![0.0; earlier_words.len()];
         for &(layer, head) in &self.identity_heads {
             let layer_index = pass.identity_layers.iter().position(|&captured| captured == layer).expect("identity layer in the read pass");
@@ -184,7 +184,7 @@ impl EdgeRead {
 
     /// Greedy left to right (`edge_read.attention_ids`): join the earlier ID with the largest summed score if it clears
     /// `threshold` (strict), else start a new ID. Returns the ID per word, and the decisions with their scores.
-    fn attention_ids(&self, pass: &ReadPass, words: &[Word], word_indices: &[usize], threshold: f32, kind: Kind)
+    fn attention_ids(&self, pass: &PromptPass, words: &[Word], word_indices: &[usize], threshold: f32, kind: Kind)
         -> (HashMap<usize, usize>, Vec<IdentityDecision>) {
         let (mut ids, mut decisions, mut id_count) = (HashMap::new(), Vec::new(), 0);
         for position in 0..word_indices.len() {
@@ -210,8 +210,8 @@ impl EdgeRead {
     }
 
     /// The kinds, boundaries, identities and program read off one prompt (`edge_read.read_program`, `gold_read=False`).
-    pub fn read(&self, words: &[Word], pass: &ReadPass) -> Reading {
-        let word_rows: Vec<Vec<f32>> = words.iter().map(|word| word_row(pass, word)).collect();
+    pub fn read(&self, words: &[Word], pass: &PromptPass) -> Reading {
+        let word_rows: Vec<Vec<f32>> = words.iter().map(|word| self.word_row(pass, word)).collect();
         let kinds: Vec<Option<Kind>> = (0..words.len())
             .map(|word_index| words[word_index].field.map(|_| KINDS[self.kind.class(&word_rows[word_index])])).collect();
         let boundaries: Vec<Option<bool>> = (0..words.len())

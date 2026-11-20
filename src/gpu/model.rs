@@ -9,7 +9,7 @@
 //!
 //! Every `enqueue_*` function only enqueues work that reads device memory, so it can be captured into a graph.
 //! Layer loops (`prefill_layers`, `enqueue_token`, `enqueue_batch_step`) are where per-layer hooks go.
-use cuda_core::{CudaStream, DeviceBuffer};
+use cuda_core::{CudaStream, DeviceBuffer, DeviceCopy, IntoResult, sys};
 use cuda_core::simt::LaunchConfig;
 use crate::error::{Error, Result};
 use crate::gpu::{Kernels, WARP_SIZE, launch_blocks, launch_per_element};
@@ -38,9 +38,9 @@ pub struct GpuState {
     pub k_cache: Vec<DeviceBuffer<u16>>,   // per layer [max_ctx, kv_heads, head_dim] BF16
     pub v_cache: Vec<DeviceBuffer<u16>>,
     pub rope_table: DeviceBuffer<f32>,     // [max_ctx, head_dim / 2, (cos, sin)]
-    pub partial_max: DeviceBuffer<f32>,    // [kv_heads, max_chunks, group]
-    pub partial_sum: DeviceBuffer<f32>,    // [kv_heads, max_chunks, group]
-    pub partial_output: DeviceBuffer<f32>, // [kv_heads, max_chunks, group, head_dim]
+    pub partial_max: DeviceBuffer<f32>,    // [kv_heads, max_chunks + 1, group]; the last chunk is the board's
+    pub partial_sum: DeviceBuffer<f32>,    // [kv_heads, max_chunks + 1, group]
+    pub partial_output: DeviceBuffer<f32>, // [kv_heads, max_chunks + 1, group, head_dim]
     pub token_and_position: DeviceBuffer<u32>, // [token, position]
     pub top_values: DeviceBuffer<f32>,     // [TOP_K]
     pub top_ids: DeviceBuffer<u32>,        // [TOP_K]
@@ -48,8 +48,8 @@ pub struct GpuState {
     pub position_offset: usize,
     // opt-in probe: residual after each layer, copied (with a sync) when Some. Never set while capturing a graph.
     pub layer_outputs: Option<Vec<Vec<f32>>>,
-    /// Solved atoms as extra K/V rows that prefill attends to. Decode does not read it yet.
-    pub board: Option<SlotBoard>,
+    /// Solved atoms as extra K/V rows that prefill and decode attend to. Empty: the plain model exactly.
+    pub board: SlotBoard,
 }
 
 /// cos and sin per (position, pair), same f32 formula as `ops::rope`, so angles match bit for bit.
@@ -74,7 +74,7 @@ impl GpuState {
         let hidden_size = cfg.hidden_size;
         let kv_width = cfg.num_key_value_heads * cfg.head_dim();
         let max_chunks = max_ctx.div_ceil(ATTENTION_CHUNK);
-        let partial_slots = cfg.num_key_value_heads * max_chunks * GROUP_SIZE;
+        let partial_slots = cfg.num_key_value_heads * (max_chunks + 1) * GROUP_SIZE;
         let zeros_f32 = |element_count| DeviceBuffer::<f32>::zeroed(stream, element_count);
         let cache_layers = || (0..cfg.num_hidden_layers)
             .map(|_| DeviceBuffer::<u16>::zeroed(stream, max_ctx * kv_width))
@@ -98,18 +98,16 @@ impl GpuState {
             position: 0,
             position_offset: 0,
             layer_outputs: None,
-            board: None,
+            board: SlotBoard::new(model, stream)?,
         })
     }
 
     /// Back to position 0 with no offset and an empty board, for a new prompt. Old cache rows stay but are
     /// never read again: attention reads rows up to the current position only.
-    pub fn restart(&mut self) {
+    pub fn restart(&mut self, stream: &CudaStream) -> Result<()> {
         self.position = 0;
         self.position_offset = 0;
-        if let Some(board) = &mut self.board {
-            board.clear();
-        }
+        self.board.clear(stream)
     }
 }
 
@@ -137,18 +135,21 @@ pub fn enqueue_sample(kernels: &Kernels, stream: &CudaStream, state: &mut GpuSta
     Ok(())
 }
 
-/// Split-KV decode attention for one layer. Grid fixed at max_chunks (graph-safe); blocks past pos exit.
+/// Split-KV decode attention for one layer. Grid fixed at max_chunks plus the board's chunk (graph-safe);
+/// blocks past pos, and the board's when it is empty, exit.
 fn launch_attention(kernels: &Kernels, stream: &CudaStream, state: &mut GpuState, layer_index: usize, num_kv_heads: usize) -> Result<()> {
     let max_chunks = state.max_ctx.div_ceil(ATTENTION_CHUNK);
-    let partial_config = LaunchConfig { grid_dim: (max_chunks as u32, num_kv_heads as u32, 1), block_dim: ((ATTENTION_WARPS * WARP_SIZE) as u32, 1, 1), shared_mem_bytes: 0 };
+    let partial_config = LaunchConfig { grid_dim: (max_chunks as u32 + 1, num_kv_heads as u32, 1), block_dim: ((ATTENTION_WARPS * WARP_SIZE) as u32, 1, 1), shared_mem_bytes: 0 };
     let combine_config = launch_blocks(num_kv_heads * GROUP_SIZE, HEAD_DIM as u32, 0);
-    // SAFETY: grid matches (chunk, kv_head) indexing; partial buffers sized for max_chunks;
-    // caches hold max_ctx rows and pos < max_ctx (checked by the callers).
+    let board = &state.board;
+    // SAFETY: grid matches (chunk, kv_head) indexing; partial buffers sized for max_chunks + 1;
+    // caches hold max_ctx rows and pos < max_ctx (checked by the callers); the board holds MAX_BOARD_ROWS >= its row count.
     unsafe {
         kernels.attention.attention_partial(stream, partial_config, &state.qkv, &state.k_cache[layer_index], &state.v_cache[layer_index],
-            &state.token_and_position, num_kv_heads as u32, &mut state.partial_max, &mut state.partial_sum, &mut state.partial_output)?;
+            &state.token_and_position, num_kv_heads as u32, &board.keys[layer_index], &board.values[layer_index], &board.row_count_on_device,
+            max_chunks as u32, &mut state.partial_max, &mut state.partial_sum, &mut state.partial_output)?;
         kernels.attention.attention_combine(stream, combine_config, &state.partial_max, &state.partial_sum, &state.partial_output,
-            &state.token_and_position, max_chunks as u32, &mut state.attn)?;
+            &state.token_and_position, &board.row_count_on_device, max_chunks as u32, &mut state.attn)?;
     }
     Ok(())
 }
@@ -191,26 +192,33 @@ pub struct PrefillScratch {
     pub gate_up: DeviceBuffer<f32>,          // [max_prompt, 2 * intermediate]
     pub activated_bits: DeviceBuffer<u16>,   // [max_prompt, intermediate]
     pub no_bias: DeviceBuffer<f32>,          // empty: GEMMs without bias
-    // opt-in probe: every residual row after each layer, [max_prompt, hidden] per layer, copied (with a sync) when
-    // Some. Holds the last chunk only. Never set while capturing a graph.
-    pub layer_outputs: Option<Vec<Vec<f32>>>,
-    // opt-in engine probes, same rules: the residual entering each layer (index 0 = embeddings, HF hidden_states[l]),
-    // and the rotated query rows of chosen layers
+    // opt-in engine probes, copied (with a sync) when Some: the residual entering each layer (index 0 = embeddings,
+    // HF hidden_states[l]), [positions, hidden] per layer, and the rotated query rows of chosen layers. Row r of a
+    // call lands at position start_pos + r, so consecutive calls (a context, then its question) fill one capture.
     pub layer_inputs: Option<Vec<Vec<f32>>>,
     pub query_probe: Option<QueryProbe>,
 }
 
-/// BF16 query rows after RoPE, [max_prompt, attention_width] per listed layer, as attention reads them.
+/// BF16 query rows after RoPE, [positions, attention_width] per listed layer, as attention reads them.
 pub struct QueryProbe {
     pub layers: Vec<usize>,
     pub rows: Vec<Vec<u16>>,
 }
 
-impl QueryProbe {
-    pub fn new(layers: Vec<usize>, model: &GpuModel, max_prompt: usize) -> Self {
-        let rows = vec![vec![0; max_prompt * model.cfg.attention_width()]; layers.len()];
-        QueryProbe { layers, rows }
-    }
+/// Copies rows 0..row_count of `source` into rows first_row.. of `capture`, then syncs (probes only).
+pub(crate) fn copy_rows_to_host<T: DeviceCopy>(stream: &CudaStream, source: &DeviceBuffer<T>, row_width: usize, row_count: usize,
+                                    capture: &mut [T], first_row: usize) -> Result<()> {
+    let capture_length = capture.len();
+    let capture_rows = capture.get_mut(first_row * row_width..(first_row + row_count) * row_width)
+        .ok_or_else(|| Error::OutOfBounds(format!("capture of {} rows, rows {first_row}.. written", capture_length / row_width)))?;
+    assert!(capture_rows.len() <= source.len());
+    // SAFETY: both ranges hold capture_rows.len() elements (checked above); the sync below ends the copy before
+    // `capture` can be touched again.
+    unsafe {
+        sys::cuMemcpyDtoHAsync_v2(capture_rows.as_mut_ptr().cast(), source.cu_deviceptr(), size_of_val(capture_rows), stream.cu_stream())
+    }.result()?;
+    stream.synchronize()?;
+    Ok(())
 }
 
 impl PrefillScratch {
@@ -232,7 +240,6 @@ impl PrefillScratch {
             gate_up: DeviceBuffer::zeroed(stream, max_prompt * 2 * intermediate_size)?,
             activated_bits: DeviceBuffer::zeroed(stream, max_prompt * intermediate_size)?,
             no_bias: DeviceBuffer::zeroed(stream, 0)?,
-            layer_outputs: None,
             layer_inputs: None,
             query_probe: None,
         })
@@ -403,7 +410,7 @@ impl GpuModel {
         }
         for (layer_index, layer) in self.layers.iter().enumerate() {
             if let Some(layer_inputs) = &mut scratch.layer_inputs {
-                scratch.residual.copy_to_host(stream, &mut layer_inputs[layer_index])?; // syncs: probe only
+                copy_rows_to_host(stream, &scratch.residual, hidden_size, token_rows, &mut layer_inputs[layer_index], start_pos)?;
             }
             unsafe { kernels.prefill.rmsnorm_rows_bf16(stream, rows_config, &scratch.residual, &layer.attn_norm, cfg.rms_norm_eps, &mut scratch.normed_bits)? };
             launch_gemm(kernels, stream, self, &layer.qkv, token_rows, &scratch.normed_bits, &layer.qkv_bias, false, &mut scratch.qkv)?;
@@ -415,7 +422,7 @@ impl GpuModel {
             }
             if let Some(query_probe) = &mut scratch.query_probe {
                 if let Some(probe_index) = query_probe.layers.iter().position(|&probed_layer| probed_layer == layer_index) {
-                    scratch.q_bits.copy_to_host(stream, &mut query_probe.rows[probe_index])?; // syncs: probe only
+                    copy_rows_to_host(stream, &scratch.q_bits, cfg.attention_width(), token_rows, &mut query_probe.rows[probe_index], start_pos)?;
                 }
             }
             // no board: the cache stands in for the board buffers, which are never read with 0 rows
@@ -434,10 +441,6 @@ impl GpuModel {
             let activated_elements = token_rows * cfg.intermediate_size;
             unsafe { kernels.prefill.silu_mul_rows_bf16(stream, launch_per_element(activated_elements, 256), &scratch.gate_up, activated_elements as u32, &mut scratch.activated_bits)? };
             launch_gemm(kernels, stream, self, &layer.down, token_rows, &scratch.activated_bits, &scratch.no_bias, true, &mut scratch.residual)?;
-
-            if let Some(layer_outputs) = &mut scratch.layer_outputs {
-                scratch.residual.copy_to_host(stream, &mut layer_outputs[layer_index])?; // syncs: probe only
-            }
         }
         Ok(())
     }
@@ -454,7 +457,7 @@ impl GpuModel {
         }
         for chunk_ids in token_ids.chunks(scratch.max_prompt) {
             self.prefill_layers(kernels, stream, scratch, chunk_ids, state.position, state.position_offset, &state.rope_table,
-                                &mut state.k_cache, &mut state.v_cache, 0, state.max_ctx, state.board.as_ref())?;
+                                &mut state.k_cache, &mut state.v_cache, 0, state.max_ctx, Some(&state.board))?;
             state.position += chunk_ids.len();
         }
         let last_chunk_rows = (token_ids.len() - 1) % scratch.max_prompt + 1;
@@ -491,9 +494,6 @@ impl GpuModel {
     /// the residual -> norm + gate_up + silu (fused) -> down added into the residual. All activations are f32;
     /// only weights and the KV cache are BF16. Then final norm + logits for the one row.
     pub fn enqueue_token(&self, kernels: &Kernels, stream: &CudaStream, state: &mut GpuState) -> Result<()> {
-        if state.board.as_ref().is_some_and(|board| board.row_count > 0) {
-            return Err(Error::Unsupported("decode does not read the slot board yet".into()));
-        }
         let cfg = &self.cfg;
         let hidden_size = cfg.hidden_size;
         let warps_per_block = GEMV_BLOCK_THREADS as usize / WARP_SIZE;
@@ -631,8 +631,10 @@ impl GpuModel {
                 kernels.batch.rope_kv_batch(stream, launch_per_element(BATCH * layer.qkv.rows / 2, 256), &layer.qkv_bias, &batch.rope_table,
                     &batch.token_and_position, batch.position_offset as u32, num_q_heads as u32, num_kv_heads as u32, batch.max_ctx as u32,
                     &mut batch.qkv, &mut batch.k_cache[layer_index], &mut batch.v_cache[layer_index])?;
+                // no board: the grid has no board chunk, so the stand-in board arguments are never read
                 kernels.attention.attention_partial(stream, partial_config, &batch.qkv, &batch.k_cache[layer_index], &batch.v_cache[layer_index],
-                    &batch.token_and_position, num_kv_heads as u32, &mut batch.partial_max, &mut batch.partial_sum, &mut batch.partial_output)?;
+                    &batch.token_and_position, num_kv_heads as u32, &batch.k_cache[layer_index], &batch.v_cache[layer_index],
+                    &batch.token_and_position, max_chunks as u32, &mut batch.partial_max, &mut batch.partial_sum, &mut batch.partial_output)?;
                 kernels.batch.attention_combine_batch(stream, combine_config, &batch.partial_max, &batch.partial_sum, &batch.partial_output,
                     &batch.token_and_position, max_chunks as u32, &mut batch.attn_bits)?;
             }

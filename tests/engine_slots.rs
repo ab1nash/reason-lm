@@ -93,11 +93,12 @@ fn address_rows_and_board_plan_match_fixtures() {
     println!("items {}, board slots checked {slot_count}, overflow {overflow_count}", fixtures.len());
 }
 
-/// The features of the query atom from a prefix pass on the GPU, against the Python ones.
+/// The features of the query atom from the prompt pass on the GPU, against the Python ones (from the prefix alone).
 #[cfg(feature = "gpu")]
 #[test]
 fn query_features_match_fixture() -> common::TestResult {
-    use reason_lm::engine::passes::prefix_pass;
+    use reason_lm::engine::edge_read::EdgeRead;
+    use reason_lm::engine::passes::PromptPass;
     use reason_lm::engine::slots::atom_features;
     use reason_lm::gpu::model::{GpuState, PrefillScratch};
     use reason_lm::gpu::weights::GpuModel;
@@ -105,16 +106,19 @@ fn query_features_match_fixture() -> common::TestResult {
     let (_, fixtures) = read_fixtures();
     let (_cuda_context, stream, kernels) = common::gpu_setup()?;
     let model = GpuModel::upload(&repo_root().join("models/qwen3-1.7b"), &stream)?;
-    let max_prompt = fixtures.iter().filter(|fixture| fixture.query_slot.is_some()).map(|fixture| fixture.prefix_ids.len()).max().unwrap();
+    let max_prompt = fixtures.iter().map(|fixture| fixture.token_ids.len()).max().unwrap();
     let mut scratch = PrefillScratch::new(&model, max_prompt, &stream)?;
     let mut state = GpuState::new(&model, max_prompt, &stream)?;
+    let mut pass = PromptPass::new(&model, EdgeRead::from_dir(&engine_dir())?.identity_layers(), max_prompt);
     let hidden_size = model.cfg.hidden_size;
     let (mut worst_cosine, mut worst_embedding_difference, mut checked) = (1.0f32, 0.0f32, 0);
     for fixture in &fixtures {
+        // the engine splits the prompt's tokens at the question: the prefix tokenized alone must be their start
+        assert!(fixture.token_ids.starts_with(&fixture.prefix_ids), "{}: the prefix's tokens differ inside the prompt", fixture.id);
         let Some(query_slot) = &fixture.query_slot else { continue };
         let slot = &fixture.board[0];
         let rows = AddressRows { own: slot.own_rows.clone(), closing: slot.closing_rows.clone(), linked: slot.linked_rows.clone() };
-        let pass = prefix_pass(&model, &kernels, &stream, &mut state, &mut scratch, &fixture.prefix_ids)?;
+        pass.run(&model, &kernels, &stream, &mut state, &mut scratch, &fixture.token_ids)?;
         let features = atom_features(&pass, &rows, hidden_size);
         for layer_position in 0..QUERY_SLOT_LAYERS.len() {
             let layer_index = QUERY_SLOT_LAYERS[layer_position];

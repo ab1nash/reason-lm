@@ -104,8 +104,11 @@ pub mod ops {
         /// per q head; `attention_combine` merges the chunks. Blocks past `pos` exit at once.
         /// Batch row = blockIdx.z: every buffer holds gridDim.z equal row regions, `token_and_position` a
         /// [token, position] pair per row. gridDim.z = 1 is single-stream decode.
+        /// Chunk `cache_chunks` (single stream only, grid x = cache_chunks + 1) is the slot board: rows
+        /// 0..board_rows[0], no mask. The row count is read on device, so a captured graph sees board rewrites.
         #[kernel]
         pub fn attention_partial(qkv: &[f32], k_cache: &[u16], v_cache: &[u16], token_and_position: &[u32], num_kv_heads: u32,
+                                 board_keys: &[u16], board_values: &[u16], board_rows: &[u32], cache_chunks: u32,
                                  mut partial_max: DisjointSlice<f32>, mut partial_sum: DisjointSlice<f32>,
                                  mut partial_output: DisjointSlice<f32>) {
             static mut WARP_MAX: SharedArray<f32, { ATTENTION_WARPS * GROUP_SIZE }> = SharedArray::UNINIT;
@@ -119,12 +122,17 @@ pub mod ops {
             let qkv_base = batch_row * (qkv.len() / batch_rows);
             let cache_base = batch_row * (k_cache.len() / batch_rows);
             let state_base = batch_row * (partial_max.len() / batch_rows);
-            let chunk_start = chunk * ATTENTION_CHUNK;
+            let on_board = chunk == cache_chunks as usize;
             let positions = token_and_position[batch_row * 2 + POSITION_SLOT] as usize + 1;
-            if chunk_start >= positions {
+            let (chunk_start, chunk_end) = if on_board {
+                (0, board_rows[0] as usize)
+            } else {
+                (chunk * ATTENTION_CHUNK, (chunk * ATTENTION_CHUNK + ATTENTION_CHUNK).min(positions))
+            };
+            if chunk_start >= chunk_end {
                 return; // whole block exits together; combine never reads this chunk
             }
-            let chunk_end = (chunk_start + ATTENTION_CHUNK).min(positions);
+            let (key_rows, value_rows, rows_base) = if on_board { (board_keys, board_values, 0) } else { (k_cache, v_cache, cache_base) };
             let kv_width = num_kv_heads as usize * HEAD_DIM;
             let lane = warp::lane_id() as usize;
             let warp_index = thread::threadIdx_x() as usize / WARP_SIZE;
@@ -155,14 +163,14 @@ pub mod ops {
 
             let mut cached_pos = chunk_start + warp_index;
             while cached_pos < chunk_end {
-                let row_start = cache_base + cached_pos * kv_width + kv_head * HEAD_DIM + lane_dim;
+                let row_start = rows_base + cached_pos * kv_width + kv_head * HEAD_DIM + lane_dim;
                 let mut k_part = [0.0f32; DIMS_PER_LANE];
                 let mut v_part = [0.0f32; DIMS_PER_LANE];
                 let mut slot = 0;
                 #[unroll]
                 while slot < DIMS_PER_LANE {
-                    k_part[slot] = bf16_to_f32(k_cache[row_start + slot]);
-                    v_part[slot] = bf16_to_f32(v_cache[row_start + slot]);
+                    k_part[slot] = bf16_to_f32(key_rows[row_start + slot]);
+                    v_part[slot] = bf16_to_f32(value_rows[row_start + slot]);
                     slot += 1;
                 }
                 let mut head_in_group = 0;
@@ -244,26 +252,29 @@ pub mod ops {
             }
         }
 
-        /// Merges the chunks of `attention_partial`. One block of HEAD_DIM threads per q head.
-        /// out = sum(acc_i * exp(m_i - m)) / sum(l_i * exp(m_i - m)), m = max(m_i).
+        /// Merges the chunks of `attention_partial`, the board's chunk (index `cache_chunks`) too when it has rows.
+        /// One block of HEAD_DIM threads per q head. out = sum(acc_i * exp(m_i - m)) / sum(l_i * exp(m_i - m)), m = max(m_i).
         #[kernel]
         pub fn attention_combine(partial_max: &[f32], partial_sum: &[f32], partial_output: &[f32], token_and_position: &[u32],
-                                 max_chunks: u32, mut attn: DisjointSlice<f32>) {
+                                 board_rows: &[u32], cache_chunks: u32, mut attn: DisjointSlice<f32>) {
             let q_head = thread::blockIdx_x() as usize;
             let dim = thread::threadIdx_x() as usize;
             let kv_head = q_head / GROUP_SIZE;
             let head_in_group = q_head % GROUP_SIZE;
-            let chunk_count = (token_and_position[POSITION_SLOT] as usize + 1).div_ceil(ATTENTION_CHUNK);
-            let chunk_base = kv_head * max_chunks as usize;
+            let cache_chunk_count = (token_and_position[POSITION_SLOT] as usize + 1).div_ceil(ATTENTION_CHUNK);
+            let chunk_count = cache_chunk_count + (board_rows[0] > 0) as usize;
+            let chunk_base = kv_head * (cache_chunks as usize + 1);
+            // the board's chunk sits at cache_chunks, after the unused cache chunks
+            let chunk_slot = |chunk: usize| if chunk < cache_chunk_count { chunk } else { cache_chunks as usize };
 
             let mut global_max = f32::MIN;
             for chunk in 0..chunk_count {
-                global_max = global_max.max(partial_max[(chunk_base + chunk) * GROUP_SIZE + head_in_group]);
+                global_max = global_max.max(partial_max[(chunk_base + chunk_slot(chunk)) * GROUP_SIZE + head_in_group]);
             }
             let mut total_sum = 0.0f32;
             let mut output = 0.0f32;
             for chunk in 0..chunk_count {
-                let state_index = (chunk_base + chunk) * GROUP_SIZE + head_in_group;
+                let state_index = (chunk_base + chunk_slot(chunk)) * GROUP_SIZE + head_in_group;
                 let correction = (partial_max[state_index] - global_max).exp();
                 total_sum += partial_sum[state_index] * correction;
                 output += partial_output[state_index * HEAD_DIM + dim] * correction;

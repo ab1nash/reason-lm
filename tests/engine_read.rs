@@ -4,8 +4,8 @@ mod fixtures;
 
 use common::*;
 use fixtures::*;
-use reason_lm::engine::edge_read::{EdgeRead, Kind, Reading, closed_statement_input, statement_ends, word_row};
-use reason_lm::engine::passes::{ReadPass, read_pass};
+use reason_lm::engine::edge_read::{EdgeRead, Kind, Reading, closed_statement_input, statement_ends};
+use reason_lm::engine::passes::PromptPass;
 use reason_lm::engine::words::{Word, prompt_words};
 use reason_lm::gpu::model::{GpuState, PrefillScratch};
 use reason_lm::gpu::weights::GpuModel;
@@ -33,14 +33,14 @@ fn margin(logits: &[f32], read_class: usize, fixture_class: usize) -> f32 {
 }
 
 /// Pred words whose role or sign top two logits, or scope logits, lie within `LOGIT_MARGIN`: where a numeric flip can change the program.
-fn near_ties(edge_read: &EdgeRead, words: &[Word], pass: &ReadPass, reading: &Reading) -> Vec<String> {
+fn near_ties(edge_read: &EdgeRead, words: &[Word], pass: &PromptPass, reading: &Reading) -> Vec<String> {
     let ends = statement_ends(words, &reading.boundaries);
     let mut ties = Vec::new();
     for word in 0..words.len() {
         if reading.kinds[word] != Some(Kind::Pred) {
             continue;
         }
-        let input = closed_statement_input(&word_row(pass, &words[word]), &word_row(pass, &words[ends[word].unwrap()]));
+        let input = closed_statement_input(&edge_read.word_row(pass, &words[word]), &edge_read.word_row(pass, &words[ends[word].unwrap()]));
         for (head_name, head) in [("role", &edge_read.role), ("sign", &edge_read.sign), ("scope", &edge_read.scope)] {
             let mut logits = head.logits(&input);
             logits.sort_by(|first, second| second.total_cmp(first));
@@ -64,7 +64,7 @@ fn edge_read_matches_python() -> TestResult {
     let model = GpuModel::upload(&model_dir(), &stream)?;
     let mut state = GpuState::new(&model, MAX_CTX, &stream)?;
     let mut scratch = PrefillScratch::new(&model, MAX_PROMPT, &stream)?;
-    let identity_layers = edge_read.identity_layers();
+    let mut pass = PromptPass::new(&model, edge_read.identity_layers(), MAX_PROMPT);
 
     let (mut exact_programs, mut tied_programs, mut flip_count, mut max_score_difference) = (0, 0, 0, 0.0f32);
     for fixture in &fixtures {
@@ -80,13 +80,13 @@ fn edge_read_matches_python() -> TestResult {
                        "{}: word {word_index}", fixture.id);
         }
 
-        let pass = read_pass(&model, &kernels, &stream, &mut state, &mut scratch, &fixture.token_ids, edge_read.read_layer, &identity_layers)?;
+        pass.run(&model, &kernels, &stream, &mut state, &mut scratch, &fixture.token_ids)?;
         let reading = edge_read.read(&words, &pass);
 
         let mut flips = Vec::new();
         for word_index in 0..words.len() {
             let fixture_word = &fixture.words[word_index];
-            let row = word_row(&pass, &words[word_index]);
+            let row = edge_read.word_row(&pass, &words[word_index]);
             if let (Some(read_kind), Some(fixture_kind)) = (reading.kinds[word_index], fixture_word.kind.as_deref()) {
                 if kind_name(read_kind) != fixture_kind {
                     let class_of = |name: &str| ["Pred", "Const", "Other"].iter().position(|&kind| kind == name).unwrap();

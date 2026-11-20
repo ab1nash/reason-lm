@@ -1,6 +1,6 @@
 //! The host side of the KV slots (design/LLD.md): which prefix rows address an atom, the features taken from them,
 //! the adapter that turns features and a truth into two residual rows, and the plan of the whole board.
-use crate::engine::passes::PrefixPass;
+use crate::engine::passes::PromptPass;
 use crate::engine::program::{AtomKey, Program, Scope};
 use crate::engine::solver::{BoardAtom, Truth};
 use crate::engine::words::Word;
@@ -87,7 +87,7 @@ pub fn address_rows(program: &Program, words: &[Word], prefix_offsets: &[(usize,
 
 /// Per layer, the means of the residual rows entering it over the own, closing and linked rows: [layers, 3, hidden],
 /// as `kv_slot_adapter.atom_features`.
-pub fn atom_features(pass: &PrefixPass, rows: &AddressRows, hidden_size: usize) -> Vec<f32> {
+pub fn atom_features(pass: &PromptPass, rows: &AddressRows, hidden_size: usize) -> Vec<f32> {
     let mut features = Vec::with_capacity(pass.layer_inputs.len() * INPUT_KINDS * hidden_size);
     for layer_rows in &pass.layer_inputs {
         for kind_rows in [&rows.own, &rows.closing, &rows.linked] {

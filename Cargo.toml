@@ -23,6 +23,10 @@ required-features = ["cublas-baseline"]
 name = "engine_run"
 required-features = ["gpu"]
 
+[[bin]]
+name = "engine_chat"
+required-features = ["gpu"]
+
 [dependencies]
 cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }
 cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }
