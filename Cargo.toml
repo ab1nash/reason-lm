@@ -12,10 +12,6 @@ cublas-baseline = ["gpu"]
 qwen3 = ["gpu"]
 
 [[bin]]
-name = "gpu_bench"
-required-features = ["gpu"]
-
-[[bin]]
 name = "gemm_baseline"
 required-features = ["cublas-baseline"]
 

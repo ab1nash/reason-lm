@@ -1,7 +1,6 @@
 //! GPU backend. Top level: what the model and the board touch, `weights` (upload), `model` (prefill, decode,
 //! batch), `graph` (captured replays), `board` (slot K/V beside the cache). `kernels/` holds the math below it.
 pub mod kernels;
-pub mod bench;
 pub mod weights;
 pub mod model;
 pub mod graph;
@@ -17,7 +16,6 @@ pub use kernels::device::WARP_SIZE;
 
 pub struct Kernels {
     pub elementwise: ops::elementwise::LoadedModule,
-    pub bench: ops::bench::LoadedModule,
     pub reduce: ops::reduce::LoadedModule,
     pub attention: ops::attention::LoadedModule,
     pub sample: ops::sample::LoadedModule,
@@ -34,7 +32,6 @@ impl Kernels {
         let module = unsafe {ops::load(cuda_context)?};
         Ok(Kernels {
             elementwise: ops::elementwise::LoadedModule::from_parent(&module)?,
-            bench: ops::bench::LoadedModule::from_parent(&module)?,
             reduce: ops::reduce::LoadedModule::from_parent(&module)?,
             attention: ops::attention::LoadedModule::from_parent(&module)?,
             sample: ops::sample::LoadedModule::from_parent(&module)?,

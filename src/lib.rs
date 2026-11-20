@@ -10,5 +10,4 @@ pub mod weights;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
-pub mod benchmark;
 pub mod engine;

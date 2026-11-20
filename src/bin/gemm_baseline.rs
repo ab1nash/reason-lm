@@ -1,10 +1,36 @@
 use std::path::PathBuf;
-use cuda_core::{CudaContext, DeviceBuffer};
+use cuda_core::{CudaContext, CudaStream, DeviceBuffer, DriverError, sys};
 use reason_lm::config::Config;
-use reason_lm::gpu::bench::time_kernel;
 use reason_lm::gpu::kernels::cublas::{Cublas, CublasGemm};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+struct Timing {
+    micros_per_call: f32,
+}
+
+const WARMUP_CALLS: usize = 3;
+const MEASURED_RUNS: usize = 7;
+
+/// Median over MEASURED_RUNS of (GPU event time for `iterations` calls) / iterations.
+fn time_kernel<E: From<DriverError>>(stream: &CudaStream, iterations: usize, mut enqueue: impl FnMut() -> Result<(), E>) -> Result<Timing, E> {
+    for _ in 0..WARMUP_CALLS {
+        enqueue()?;
+    }
+    let timing_flags = Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT);
+    let mut run_micros = Vec::with_capacity(MEASURED_RUNS);
+    for _ in 0..MEASURED_RUNS {
+        let start = stream.record_event(timing_flags)?;
+        for _ in 0..iterations {
+            enqueue()?;
+        }
+        let end = stream.record_event(timing_flags)?;
+        end.synchronize()?;
+        run_micros.push(start.elapsed_ms(&end)? * 1000.0 / iterations as f32);
+    }
+    run_micros.sort_by(|left, right| left.total_cmp(right));
+    Ok(Timing { micros_per_call: run_micros[MEASURED_RUNS / 2] })
+}
 
 fn main() -> Result<(), BoxError> {
     let model_dir: PathBuf = std::env::args().nth(1).expect("usage: gemm_baseline <model_dir>").into();

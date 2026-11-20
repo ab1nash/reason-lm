@@ -6,7 +6,6 @@ use tokenizers::Tokenizer;
 use reason_lm::model::State;
 use reason_lm::weights::Model;
 use reason_lm::sampler::Sampler;
-use reason_lm::benchmark::append_score;
 #[cfg(feature = "gpu")]
 use std::sync::Arc;
 #[cfg(feature = "gpu")]
@@ -168,8 +167,6 @@ fn main() -> Result<(), BoxError> {
     if std::env::args().any(|arg| arg =="--greedy" || arg == "-g") {
         sampler.temperature = 0.0;
     }
-    let benchmark_label = std::env::args().skip_while(|arg| arg != "--bench").nth(1);
-
     print_sth(">")?;
     for input_line in std::io::stdin().lock().lines() {
         let input_line = input_line?;
@@ -193,7 +190,6 @@ fn main() -> Result<(), BoxError> {
         let reply_token_count = session.reply(&mut sampler, &end_token_ids)?;
         let tok_ps = reply_token_count as f32 / decode_marker.elapsed().as_secs_f32();
         eprintln!("[decoder: {} tokens, {tok_ps:.2} tok/s]", reply_token_count);
-        if let Some(label) = &benchmark_label {append_score(label, tok_ps)?;}
         println!();
 
         // Close the assistant turn in the cache so the next user turn starts cleanly.

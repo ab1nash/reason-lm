@@ -1288,22 +1288,4 @@ pub mod ops {
             }
         }
     }
-
-    pub mod bench {
-        use cuda_device::{DisjointSlice, kernel, thread};
-
-        /// destination = source. One f32 per thread. Bytes moved = 2 x buffer size.
-        #[kernel]
-        pub fn copy_f32(source: &[f32], mut destination: DisjointSlice<f32>) {
-            let index = thread::index_1d();
-            let element = index.get();
-            if let Some(destination_value) = destination.get_mut(index) {
-                *destination_value = source[element];
-            }
-        }
-
-        /// Does nothing. Its time = launch cost.
-        #[kernel]
-        pub fn empty() {}
-    }
 }
