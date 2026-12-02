@@ -1,3 +1,4 @@
+
 use crate::weights::Matrix;
 
 // rust typically optimizes code regardless of syntax.
@@ -13,7 +14,7 @@ pub fn linear(y: &mut [f32], w: &Matrix, b: Option<&[f32]>, x: &[f32]) {
     debug_assert_eq!(y.len(), w.rows);
     // traverse by cols using chunks_exact()
     for (out_row_idx, row) in w.data.chunks_exact(w.cols).enumerate() {
-        let dot: f32 = (0..w.cols).map(|col| row[col] * x[col]).sum();
+        let dot: f32 = (0..w.cols).map(|col| row[col].to_f32() * x[col]).sum();
         // rustic way to handle optional values: by using a lambda
         y[out_row_idx] = dot + b.map_or(0.0, |b_arr| b_arr[out_row_idx]);
     }
@@ -28,6 +29,14 @@ pub fn rmsnorm(y: &mut [f32], v: &[f32], gain: &[f32], eps: f32) {
     let l2_norm: f32 = (eps + v.iter().map(|x| x*x ).sum::<f32>() / v.len() as f32).sqrt();
     for idx in 0..v.len() {
         y[idx] = v[idx] * gain[idx] / l2_norm;
+    }
+}
+
+pub fn rmsnorm_in_place(values: &mut [f32], gain: &[f32], eps: f32) {
+    debug_assert_eq!(values.len(), gain.len());
+    let l2_norm: f32 = (eps + values.iter().map(|x| x*x).sum::<f32>() / values.len() as f32).sqrt();
+    for idx in 0..values.len() {
+        values[idx] = values[idx] * gain[idx] / l2_norm;
     }
 }
 

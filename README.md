@@ -6,9 +6,13 @@ Current reasoning efforts do really well to be fair. However, they do not really
 
 But humans do not think in the same way. Past research suggests that our brains have a different, async path for reasoning beyond looking at things and thinking through (perception) [incomplete section, read all papers then rewrite]. We leverage the same path in transformers by introducing a separately running thinking board that takes in logical predicates from the chat context and processes them. This also makes it deterministic to an extent, which means we also have scope for adding other thinking techniques in a similar manner. See Fig. 1 for an architectural overview.
 
-
-
 This project is a small effort to bridge that gap at the embedding level instead of through text-level engineering.
+
+
+
+## Dos and Donts
+
+1. Don't update file weights when running. We use memmaps to save on loading everything into the memory.
 
 ## Requirements
 
@@ -16,6 +20,7 @@ Linux
 cuda-oxide (and a compatible GPU)
 
 We intend to make this accessible on even smaller devices in the future.
+
 ## Setup
 
 ```bash
@@ -31,7 +36,9 @@ Fix anything doctor reports before building.
 ```bash
 cargo run --release --bin chat -- ../models/qwen2.5-0.5b-instruct
 ```
+
 Use `--greedy` for greedy sampling. By default, it applies top-k + top-p and then samples proportionally to pick the final output tokens.
+
 ## Test
 
 #### Sanity check for rust code vs standard python impls
@@ -53,9 +60,10 @@ Any and all feedback is welcome!
 1. [x] Finalize prerequisites, scope out the project
 2. [x] Write a device-independent LLM inference system for Qwen2.5-0.5-Instruct
 3. [ ] Move inference to GPU, by using `cuda-oxide`. Write GPU equivalents for:
-    a. [ ] math operations
-    b. [ ] model buffers
-    c. [ ] the forward pass
+
+   a. [ ] math operations
+     b. [ ] model buffers
+     c. [ ] the forward pass
 4. [ ] Add basic enhancements like CoT
 5. [ ] [baseline] Run tests to see base performance
 6. [ ] Test research ideas
@@ -65,5 +73,3 @@ Any and all feedback is welcome!
 10. [ ] add multimodality for processing images, videos, and audio.
 
 A moonshot goal of this project is to solve genesis (create new ideas organically), but that is dependent on the rest of the foundational work first.
-
- 

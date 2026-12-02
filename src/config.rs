@@ -24,7 +24,8 @@ pub struct Config {
     /// than the hidden vector.
     /// Qwen2.5-0.5B: 2 KV heads, 14 query heads.
     pub num_key_value_heads: usize,
-    pub num_attention_heads: usize
+    pub num_attention_heads: usize,
+    pub head_dim: Option<usize>
 }
 
 impl Config {
@@ -35,17 +36,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.model_type != "qwen2" {
-            return Err(Error::Shape(format!("model_type {} is not qwen2", self.model_type)));
+        if self.model_type != "qwen2" && self.model_type != "qwen3" {
+            return Err(Error::Shape(format!("model_type {} is not qwen2 or qwen3", self.model_type)));
         }
         if !self.tie_word_embeddings {
             return Err(Error::Shape("untied lm_head is not supported".into()));
         }
-        if self.hidden_size % self.num_attention_heads != 0
-            || self.num_attention_heads % self.num_key_value_heads != 0 
-            {
-                return Err(Error::Shape("attn or KV heads do not divide evenly".into()));
-            }
         Ok(())
     }
 
@@ -77,7 +73,7 @@ impl Config {
     /// assert_eq!(config.head_dim(), 64);
     /// ```
     pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
+        self.head_dim.unwrap_or(self.hidden_size / self.num_attention_heads)
     }
     
     /// Returns how many query heads share a single KV head.

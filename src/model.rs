@@ -1,6 +1,8 @@
+
+
 use crate::error::{Error, Result};
 use crate::weights::Model;
-use crate::ops::{linear, rmsnorm, rope, silu, softmax};
+use crate::ops::{linear, rmsnorm, rmsnorm_in_place, rope, silu, softmax};
 
 pub struct State {
     max_ctx: usize,
@@ -28,6 +30,7 @@ impl State {
     pub fn new(model: &Model, max_ctx: usize) -> Self {
         let cfg = &model.cfg;
         let hidden_size = cfg.hidden_size;
+        let num_attention_heads = cfg.num_attention_heads;
         let (num_kv_heads, head_dim) = (cfg.num_key_value_heads, cfg.head_dim());
         let imd_size = cfg.intermediate_size;
         let zeros = |len| vec![0.0; len];
@@ -36,11 +39,11 @@ impl State {
             max_ctx,
             k_cache: vec![zeros(max_ctx * num_kv_heads * head_dim); cfg.num_hidden_layers],
             v_cache: vec![zeros(max_ctx * num_kv_heads * head_dim); cfg.num_hidden_layers],
-            attn: zeros(hidden_size),
+            attn: zeros(num_attention_heads * head_dim),
             residual: zeros(hidden_size),
             scratch_residual: zeros(hidden_size),
             block_out: zeros(hidden_size),
-            q: zeros(hidden_size),
+            q: zeros(num_attention_heads * head_dim),
             k: zeros(num_kv_heads * head_dim),
             v: zeros(num_kv_heads * head_dim),
             gate: zeros(imd_size),
@@ -68,21 +71,30 @@ impl Model {
 
         // tokenid -> embedding
         let embedding_start = token_id as usize * hidden_size;
-        state.residual.copy_from_slice(&self.token_embeddings.data[embedding_start..embedding_start + hidden_size]);
+        for dim in 0..hidden_size {
+            state.residual[dim] = self.token_embeddings.data[embedding_start + dim].to_f32();
+        }
+
 
         // run forward pass
         for (idx, layer) in self.layers.iter().enumerate() {
             // norm and update q,k,v for this layer
             rmsnorm(&mut state.scratch_residual, &state.residual, &layer.attn_norm, cfg.rms_norm_eps);
-            linear(&mut state.q, &layer.q, Some(&layer.q_bias),  &state.scratch_residual);
-            linear(&mut state.k, &layer.k, Some(&layer.k_bias), &state.scratch_residual);
-            linear(&mut state.v, &layer.v, Some(&layer.v_bias), &state.scratch_residual);
+            linear(&mut state.q, &layer.q, layer.q_bias.as_deref(),  &state.scratch_residual);
+            linear(&mut state.k, &layer.k, layer.k_bias.as_deref(), &state.scratch_residual);
+            linear(&mut state.v, &layer.v, layer.v_bias.as_deref(), &state.scratch_residual);
 
             // add position angles to heads
             for head in state.q.chunks_exact_mut(head_dim) {
+                if let Some(q_norm) = &layer.q_norm {
+                    rmsnorm_in_place(head, q_norm, cfg.rms_norm_eps);
+                }
                 rope(head, pos + state.position_offset, cfg.rope_theta);
             }
             for head in state.k.chunks_exact_mut(head_dim) {
+                if let Some(k_norm) = &layer.k_norm {
+                    rmsnorm_in_place(head, k_norm, cfg.rms_norm_eps);
+                }
                 rope(head, pos + state.position_offset, cfg.rope_theta);
             }
             ///// cache code
