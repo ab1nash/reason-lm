@@ -37,7 +37,7 @@ impl AddressRows {
 struct Statement<'program> { scope: Option<Scope>, entity: Option<usize>, words: &'program [usize], end: usize }
 
 /// Token rows overlapping the byte span [start, end): `kv_slot_sources.span_rows`.
-fn span_rows(offsets: &[(usize, usize)], start: usize, end: usize) -> Vec<usize> {
+pub fn span_rows(offsets: &[(usize, usize)], start: usize, end: usize) -> Vec<usize> {
     (0..offsets.len()).filter(|&row| offsets[row].0 < end && offsets[row].1 > start).collect()
 }
 

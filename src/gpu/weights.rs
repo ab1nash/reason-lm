@@ -109,7 +109,11 @@ impl GpuModel {
             read_bf16_vec(&checkpoint, tensor_name, &[element_count])
         };
 
-        let mut arena = ArenaBuilder { bits: Vec::new() };
+        // reserved up front: growing by doubling would hold the old and new buffers at once, about twice the model
+        let layer_elements = (attention_width + 2 * kv_width) * hidden_size + hidden_size * attention_width + 3 * intermediate_size * hidden_size;
+        let matrix_count = 1 + 4 * cfg.num_hidden_layers;
+        let arena_elements = cfg.vocab_size * hidden_size + cfg.num_hidden_layers * layer_elements + matrix_count * ARENA_ALIGN_ELEMENTS;
+        let mut arena = ArenaBuilder { bits: Vec::with_capacity(arena_elements) };
         let embedding_bits = matrix_bits("model.embed_tokens.weight", cfg.vocab_size, hidden_size)?;
         let token_embeddings = arena.push_matrix(&[embedding_bits], cfg.vocab_size, hidden_size);
 

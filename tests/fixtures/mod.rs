@@ -72,8 +72,9 @@ pub fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
+/// `items/engine-rust`, or the repository-relative ENGINE_DIR (another export, e.g. one under a mask).
 pub fn engine_dir() -> PathBuf {
-    repo_root().join("items/engine-rust")
+    repo_root().join(std::env::var("ENGINE_DIR").unwrap_or("items/engine-rust".to_string()))
 }
 
 pub fn read_fixtures() -> (FixtureHeader, Vec<FixtureItem>) {

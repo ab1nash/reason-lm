@@ -11,3 +11,4 @@ pub mod weights;
 pub mod gpu;
 
 pub mod engine;
+pub mod mining;

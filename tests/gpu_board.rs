@@ -4,6 +4,7 @@ mod common;
 use std::path::PathBuf;
 use common::*;
 use reason_lm::gpu::Kernels;
+use reason_lm::gpu::board::{EVERY_ROW_TYPE, ROW_THOUGHT, SLOT_ROWS};
 use reason_lm::gpu::graph::TokenGraph;
 use reason_lm::gpu::model::{GpuState, PrefillScratch, SampleSettings, enqueue_sample};
 use reason_lm::gpu::weights::GpuModel;
@@ -68,6 +69,80 @@ fn empty_board_is_plain_model() -> TestResult {
         model.forward(&kernels, &stream, &mut cleared, token_ids[step])?;
         assert_eq!(cleared.logits.to_host_vec(&stream)?, plain.logits.to_host_vec(&stream)?, "decode step {step}");
     }
+    Ok(())
+}
+
+/// A board no row type sees must leave prefill and decode bit for bit the plain model, though its tile is read.
+/// Seen by thought rows only, prompt rows stay plain and decode over thought rows matches the board seen by all.
+#[test]
+fn visibility_mask_hides_board_by_row_type() -> TestResult {
+    let (_cuda_context, stream, kernels) = gpu_setup()?;
+    let model = GpuModel::upload(&model_dir(), &stream)?;
+    let token_ids = prompt_ids()?;
+    let word_count = model.cfg.num_hidden_layers * model.cfg.num_attention_heads;
+    let board_rows = vec![1.0; model.cfg.num_hidden_layers * SLOT_ROWS * model.cfg.hidden_size];
+    let mut scratch = PrefillScratch::new(&model, MAX_PROMPT, &stream)?;
+
+    let mut plain = GpuState::new(&model, MAX_CTX, &stream)?;
+    let mut seen = GpuState::new(&model, MAX_CTX, &stream)?;
+    let mut hidden = GpuState::new(&model, MAX_CTX, &stream)?;
+    let mut thought_only = GpuState::new(&model, MAX_CTX, &stream)?;
+    for (state, word) in [(&mut seen, EVERY_ROW_TYPE), (&mut hidden, 0), (&mut thought_only, 1 << ROW_THOUGHT)] {
+        state.board.write(&model, &kernels, &stream, &state.rope_table, &board_rows, 0)?;
+        state.board.set_visibility(&stream, &vec![word; word_count])?;
+        state.board.set_row_types(&stream, token_ids.len(), DECODE_STEPS, ROW_THOUGHT)?;
+    }
+    for state in [&mut plain, &mut seen, &mut hidden, &mut thought_only] {
+        model.prefill(&kernels, &stream, state, &mut scratch, &token_ids)?;
+    }
+    let plain_logits = plain.logits.to_host_vec(&stream)?;
+    assert_eq!(hidden.logits.to_host_vec(&stream)?, plain_logits, "hidden board, prefill");
+    assert_eq!(thought_only.logits.to_host_vec(&stream)?, plain_logits, "thought-only board, prompt rows");
+    assert_ne!(seen.logits.to_host_vec(&stream)?, plain_logits, "a seen board changes nothing");
+
+    for step in 0..DECODE_STEPS {
+        for state in [&mut plain, &mut seen, &mut hidden, &mut thought_only] {
+            model.forward(&kernels, &stream, state, token_ids[step])?;
+        }
+        assert_eq!(hidden.logits.to_host_vec(&stream)?, plain.logits.to_host_vec(&stream)?, "hidden board, decode step {step}");
+        assert_ne!(thought_only.logits.to_host_vec(&stream)?, plain.logits.to_host_vec(&stream)?, "thought rows ignore the board, step {step}");
+    }
+    Ok(())
+}
+
+/// A board seen in layers 15..27 only must leave the residual entering layers 0..=15 bit for bit plain: what the
+/// read takes from those layers cannot depend on the board (paper, identity and isolation).
+#[test]
+fn late_layer_board_leaves_early_layers_unchanged() -> TestResult {
+    let (_cuda_context, stream, kernels) = gpu_setup()?;
+    let model = GpuModel::upload(&model_dir(), &stream)?;
+    let token_ids = prompt_ids()?;
+    let (layer_count, head_count, hidden_size) = (model.cfg.num_hidden_layers, model.cfg.num_attention_heads, model.cfg.hidden_size);
+    let first_board_layer = 15;
+    let board_rows = vec![1.0; layer_count * SLOT_ROWS * hidden_size];
+    let mut scratch = PrefillScratch::new(&model, MAX_PROMPT, &stream)?;
+
+    let mut capture_layer_inputs = |state: &mut GpuState| -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+        scratch.layer_inputs = Some(vec![vec![0.0; MAX_PROMPT * hidden_size]; layer_count]);
+        model.prefill(&kernels, &stream, state, &mut scratch, &token_ids)?;
+        Ok(scratch.layer_inputs.take().ok_or("layer inputs not captured")?)
+    };
+    let plain_inputs = capture_layer_inputs(&mut GpuState::new(&model, MAX_CTX, &stream)?)?;
+    let mut late = GpuState::new(&model, MAX_CTX, &stream)?;
+    late.board.write(&model, &kernels, &stream, &late.rope_table, &board_rows, 0)?;
+    let words: Vec<u32> = (0..layer_count * head_count)
+        .map(|word_index| if word_index / head_count >= first_board_layer { EVERY_ROW_TYPE } else { 0 })
+        .collect();
+    let mask_path = std::env::temp_dir().join("late_layer_mask.json");
+    std::fs::write(&mask_path, serde_json::json!({ "words": words, "rectangles": [] }).to_string())?;
+    late.board.read_visibility(&stream, &mask_path)?;
+    assert_eq!(late.board.visibility, words);
+    let late_inputs = capture_layer_inputs(&mut late)?;
+
+    for layer_index in 0..=first_board_layer {
+        assert_eq!(late_inputs[layer_index], plain_inputs[layer_index], "residual entering layer {layer_index}");
+    }
+    assert_ne!(late_inputs[first_board_layer + 1], plain_inputs[first_board_layer + 1], "layer {first_board_layer} ignores the board");
     Ok(())
 }
 

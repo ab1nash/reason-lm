@@ -1,0 +1,3 @@
+# Every GPU test loads the whole model; in parallel they exhaust host RAM (14 GB) and the 8 GB GPU.
+[env]
+RUST_TEST_THREADS = "1"

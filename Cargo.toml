@@ -23,6 +23,29 @@ required-features = ["gpu"]
 name = "engine_chat"
 required-features = ["gpu"]
 
+[[bin]]
+name = "engine_session"
+required-features = ["gpu"]
+
+[[bin]]
+name = "cpic_check"
+required-features = ["gpu"]
+
+[[bin]]
+name = "extract_values"
+required-features = ["gpu"]
+
+[[bin]]
+name = "slot_mine"
+required-features = ["gpu"]
+
+[[bin]]
+name = "board_mine"
+required-features = ["gpu"]
+
+[[bin]]
+name = "board_tool"
+
 [dependencies]
 cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }
 cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git", optional = true }

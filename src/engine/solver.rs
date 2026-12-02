@@ -15,6 +15,14 @@ pub enum Abstain { NoEntity, Both, Dropped }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BoardAtom { pub atom: AtomKey, pub truth: Truth }
 
+/// Which entities a rule is grounded on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grounding { Every, On(usize), Nowhere }
+
+/// A rule ready to ground: `body` implies `head` on each entity of `grounding`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Clause { pub body: Vec<Literal>, pub head: Literal, pub grounding: Grounding }
+
 /// The program's facts and grounded rules asserted in one solver, with one z3 variable per atom.
 struct Premises {
     solver: Solver,
@@ -36,21 +44,34 @@ impl Premises {
     /// Facts, and rules grounded as `edge_read.solve_query` does: scope all over every entity in
     /// `entities`, scope entity on its own entity only. A fact or rule without an entity says nothing.
     fn new(program: &Program, entities: &BTreeSet<usize>) -> Self {
+        let facts: Vec<(usize, Literal)> = program.facts.iter().filter_map(|fact| fact.entity.map(|entity| (entity, fact.literal))).collect();
+        let clauses: Vec<Clause> = program.rules.iter().map(|rule| Clause {
+            body: rule.body.clone(),
+            head: rule.head,
+            grounding: match (rule.scope, rule.entity) {
+                (Scope::All, _) => Grounding::Every,
+                (Scope::Entity, Some(entity)) => Grounding::On(entity),
+                (Scope::Entity, None) => Grounding::Nowhere,
+            },
+        }).collect();
+        Premises::from_clauses(&facts, &clauses, entities)
+    }
+
+    fn from_clauses(facts: &[(usize, Literal)], clauses: &[Clause], entities: &BTreeSet<usize>) -> Self {
         let mut premises = Premises { solver: Solver::new(), variables: HashMap::new() };
-        for fact in &program.facts {
-            if let Some(entity) = fact.entity {
-                let formula = premises.formula(entity, &fact.literal);
-                premises.solver.assert(formula);
-            }
+        for (entity, literal) in facts {
+            let formula = premises.formula(*entity, literal);
+            premises.solver.assert(formula);
         }
-        for rule in &program.rules {
-            let grounded: Vec<usize> = match (rule.scope, rule.entity) {
-                (Scope::All, _) => entities.iter().copied().collect(),
-                (Scope::Entity, entity) => entity.into_iter().collect(),
+        for clause in clauses {
+            let grounded: Vec<usize> = match clause.grounding {
+                Grounding::Every => entities.iter().copied().collect(),
+                Grounding::On(entity) => vec![entity],
+                Grounding::Nowhere => Vec::new(),
             };
             for entity in grounded {
-                let body: Vec<Bool> = rule.body.iter().map(|literal| premises.formula(entity, literal)).collect();
-                let head = premises.formula(entity, &rule.head);
+                let body: Vec<Bool> = clause.body.iter().map(|literal| premises.formula(entity, literal)).collect();
+                let head = premises.formula(entity, &clause.head);
                 premises.solver.assert(Bool::and(&body).implies(head));
             }
         }
@@ -84,6 +105,13 @@ fn named_entities(program: &Program, atoms: &[AtomKey]) -> BTreeSet<usize> {
 /// Truth of each atom under the program, in the order given: `graph_engine.solve_atoms`.
 pub fn solve_atoms(program: &Program, atoms: &[AtomKey]) -> Vec<Truth> {
     let mut premises = Premises::new(program, &named_entities(program, atoms));
+    atoms.iter().map(|&atom| premises.truth(atom)).collect()
+}
+
+/// Truth of each atom under facts `(entity, literal)` and clauses, `Grounding::Every` meaning every entity in
+/// `entities`; two satisfiability calls per atom.
+pub fn solve_clauses(facts: &[(usize, Literal)], clauses: &[Clause], entities: &BTreeSet<usize>, atoms: &[AtomKey]) -> Vec<Truth> {
+    let mut premises = Premises::from_clauses(facts, clauses, entities);
     atoms.iter().map(|&atom| premises.truth(atom)).collect()
 }
 

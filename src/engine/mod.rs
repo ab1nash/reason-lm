@@ -1,10 +1,20 @@
 // the reasoning engine (design/HLD.md, design/LLD.md): read, solve, slots
+pub mod claim_lines;
+pub mod claim_log;
 pub mod edge_read;
+pub mod extract;
+pub mod goals;
 pub mod items;
+pub mod live;
+pub mod modules;
 pub mod passes;
 pub mod program;
+pub mod retrieve;
+#[cfg(feature = "gpu")]
+pub mod session;
 #[cfg(feature = "gpu")]
 pub mod run;
 pub mod slots;
 pub mod solver;
+pub mod tool;
 pub mod words;

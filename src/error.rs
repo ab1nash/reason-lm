@@ -19,6 +19,8 @@ pub enum Error {
     OutOfBounds(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
+    #[error("bad request: {0}")]
+    Request(String),
     #[error("tokenizer: {0}")]
     Tokenizer(String),
     #[error("safetensors: {0}")]

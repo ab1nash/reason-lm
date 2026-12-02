@@ -105,10 +105,13 @@ pub mod ops {
         /// Batch row = blockIdx.z: every buffer holds gridDim.z equal row regions, `token_and_position` a
         /// [token, position] pair per row. gridDim.z = 1 is single-stream decode.
         /// Chunk `cache_chunks` (single stream only, grid x = cache_chunks + 1) is the slot board: rows
-        /// 0..board_rows[0], no mask. The row count is read on device, so a captured graph sees board rewrites.
+        /// 0..board_rows[0]. q head h sees them when the bit of the token's type (`board_row_types` at its position)
+        /// is set in `board_words[word_base + h]`; a head that does not ends with sum 0, which combine adds as 0.
+        /// Row count, words and types are read on device, so a captured graph sees board rewrites.
         #[kernel]
         pub fn attention_partial(qkv: &[f32], k_cache: &[u16], v_cache: &[u16], token_and_position: &[u32], num_kv_heads: u32,
-                                 board_keys: &[u16], board_values: &[u16], board_rows: &[u32], cache_chunks: u32,
+                                 board_keys: &[u16], board_values: &[u16], board_rows: &[u32], board_words: &[u32],
+                                 board_row_types: &[u32], word_base: u32, cache_chunks: u32,
                                  mut partial_max: DisjointSlice<f32>, mut partial_sum: DisjointSlice<f32>,
                                  mut partial_output: DisjointSlice<f32>) {
             static mut WARP_MAX: SharedArray<f32, { ATTENTION_WARPS * GROUP_SIZE }> = SharedArray::UNINIT;
@@ -156,6 +159,17 @@ pub mod ops {
                 }
                 head_in_group += 1;
             }
+            let mut head_sees_board = [true; GROUP_SIZE];
+            if on_board {
+                let row_type = board_row_types[positions - 1];
+                let mut head_in_group = 0;
+                #[unroll]
+                while head_in_group < GROUP_SIZE {
+                    let word = board_words[word_base as usize + kv_head * GROUP_SIZE + head_in_group];
+                    head_sees_board[head_in_group] = (word >> row_type) & 1 != 0;
+                    head_in_group += 1;
+                }
+            }
             // not -inf: -inf - -inf = NaN in the first correction
             let mut running_max = [f32::MIN; GROUP_SIZE];
             let mut running_sum = [0.0f32; GROUP_SIZE];
@@ -184,6 +198,7 @@ pub mod ops {
                         slot += 1;
                     }
                     let score = warp_sum(lane_dot);
+                    let score = if head_sees_board[head_in_group] { score } else { f32::NEG_INFINITY };
                     let new_max = running_max[head_in_group].max(score);
                     let correction = (running_max[head_in_group] - new_max).exp();
                     let weight = (score - new_max).exp();
@@ -311,12 +326,19 @@ pub mod ops {
         /// Warp w owns query rows w*16 .. w*16+16 of its block. Query row i sits at position start_pos + i and
         /// attends cache rows 0..=start_pos + i: earlier turns plus this chunk. Scores never leave registers.
         /// `cache_base` = element offset of this sequence's cache rows (0 single-stream).
-        /// Then, if `board_rows` > 0, one more key tile: the slot board's first `board_rows` rows, unmasked (every
-        /// board row sits at a position before every query row). With no board rows the result is unchanged bit for bit.
+        /// Then, if `board_rows` > 0, one more key tile: the slot board's first `board_rows` rows (every board row
+        /// sits at a position before every query row). A query row sees them when the bit of its type
+        /// (`board_row_types`, by position) is set in this head's visibility word `board_words[word_base + q_head]`.
+        /// A row that sees none gets weight 0 and correction 1: bit for bit as with no board rows.
+        /// Cut (slot mining): a query row whose type (`cut_row_types`, by position) has its bit set in this head's
+        /// word `cut_words[word_base + q_head]` does not see cache rows cut_key_start..cut_key_end. With a zero word
+        /// nothing is cut and `cut_row_types` is never read; with no board rows `board_row_types` is never read.
         #[kernel]
         pub fn attention_prefill(q_bits: &[u16], k_cache: &[u16], v_cache: &[u16], start_pos: u32, token_rows: u32,
                                  num_kv_heads: u32, max_ctx: u32, cache_base: usize, board_keys: &[u16], board_values: &[u16],
-                                 board_rows: u32, mut attn_bits: DisjointSlice<u16>) {
+                                 board_rows: u32, board_words: &[u32], board_row_types: &[u32], cut_words: &[u32],
+                                 cut_key_start: u32, cut_key_end: u32, cut_row_types: &[u32], word_base: u32,
+                                 mut attn_bits: DisjointSlice<u16>) {
             static mut K_TILE: SharedArray<u32, KV_TILE_WORDS, 128> = SharedArray::UNINIT;
             static mut V_TILE: SharedArray<u32, KV_TILE_WORDS, 128> = SharedArray::UNINIT;
             let k_tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut K_TILE) };
@@ -337,6 +359,14 @@ pub mod ops {
             let row_low = query_tile * PREFILL_QUERY_ROWS + warp_index * 16 + group;
             let rows = [row_low, row_low + 8];
             let query_pos = [start_pos + rows[0], start_pos + rows[1]];
+            let word_index = word_base as usize + q_head;
+            let cut_word = cut_words[word_index];
+            let row_cut = |row: usize| cut_word != 0 && row < token_rows && (cut_word >> cut_row_types[start_pos + row]) & 1 != 0;
+            let rows_cut = [row_cut(rows[0]), row_cut(rows[1])];
+            let (cut_key_start, cut_key_end) = (cut_key_start as usize, cut_key_end as usize);
+            let board_word = board_words[word_index];
+            let row_sees_board = |row: usize| board_rows > 0 && row < token_rows && (board_word >> board_row_types[start_pos + row]) & 1 != 0;
+            let rows_see_board = [row_sees_board(rows[0]), row_sees_board(rows[1])];
 
             // Q fragments for 16 rows x HEAD_DIM dims (HEAD_DIM / 16 k16 steps), read once from global
             let q_pair = |row: usize, dim: usize| -> u32 {
@@ -419,7 +449,7 @@ pub mod ops {
                     k_step += 1;
                 }
 
-                // scale, mask (causal on the cache, row count on the board), per-row tile max
+                // scale, mask (causal and cut on the cache, row count and visibility on the board), per-row tile max
                 let mut tile_max = [f32::MIN; 2];
                 let mut element = 0;
                 #[unroll]
@@ -427,7 +457,8 @@ pub mod ops {
                     let (key_group, slot) = (element / 4, element % 4);
                     let half = slot / 2;
                     let key_pos = key_start + key_group * 8 + thread_in_group * 2 + slot % 2;
-                    let visible = if on_board { key_pos < board_rows } else { key_pos <= query_pos[half] };
+                    let key_cut = rows_cut[half] && cut_key_start <= key_pos && key_pos < cut_key_end;
+                    let visible = if on_board { key_pos < board_rows && rows_see_board[half] } else { key_pos <= query_pos[half] && !key_cut };
                     let value = if visible { scores[key_group][slot] * scale } else { f32::NEG_INFINITY };
                     scores[key_group][slot] = value;
                     tile_max[half] = tile_max[half].max(value);
